@@ -1,0 +1,57 @@
+{
+  "title": "Fornax — Google Colab GPUs & Training Monitor",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Compute Units Balance",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "fornax_cu_balance" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Sessions",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "fornax_active_sessions" }]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "GPU Utilization (%) by Session",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [{ "expr": "fornax_session_gpu_util_pct", "legendFormat": "{{session}} ({{accelerator}})" }]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "VRAM Used (MiB) by Session",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [{ "expr": "fornax_session_vram_used_mb", "legendFormat": "{{session}}" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Training Progress (%)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [{ "expr": "fornax_job_progress_pct", "legendFormat": "{{name}} ({{session}})" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Training Loss",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [{ "expr": "fornax_job_loss", "legendFormat": "{{name}}" }]
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "7d GPU Capacity Success Ratio",
+      "gridPos": { "x": 0, "y": 20, "w": 24, "h": 6 },
+      "targets": [{ "expr": "fornax_capacity_success_ratio", "legendFormat": "{{accelerator}}" }]
+    }
+  ]
+}
