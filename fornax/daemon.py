@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from fornax import __version__
+from fornax.capabilities import default_cli_capabilities
 from fornax.colab_client import ColabClient
 from fornax.config import FornaxConfig
 from fornax.jobs import FornaxStore, poll_cluster_once
@@ -176,6 +177,10 @@ def make_handler(
                     return
                 if parsed.path == "/api/overview":
                     self._send_json(HTTPStatus.OK, build_overview(store, poller))
+                    return
+                if parsed.path == "/api/capabilities":
+                    caps = poller.client.capabilities() if hasattr(poller.client, "capabilities") else default_cli_capabilities()
+                    self._send_json(HTTPStatus.OK, caps.to_dict())
                     return
                 if parsed.path == "/api/sessions":
                     qs = parse_qs(parsed.query)

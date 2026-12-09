@@ -4,7 +4,14 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-from fornax.config import VALID_GPUS, VALID_TPUS, resolve_colab_bin
+from fornax.capabilities import (
+    CliCapabilities,
+    probe_cli_capabilities,
+    validate_existing_session_arg,
+    validate_runtime_request,
+    validate_session_name,
+)
+from fornax.config import resolve_colab_bin
 
 SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(X-Colab-Runtime-Proxy-Token[ \t]*:[ \t]*)([^\s\"',;]+)"), r"\1[REDACTED]"),
@@ -34,6 +41,12 @@ QUOTA_ERROR_RE = re.compile(r"(usage limit|quota exceeded|insufficient compute u
 AUTH_ERROR_RE = re.compile(
     r"(\bhttp[ \t]*(?:401|403)\b|\b(?:status|code|error)[ \t:=]+(?:401|403)\b|"
     r"\bunauthorized\b|invalid_grant|re-?authenticate|login required)",
+    re.I,
+)
+
+INVALID_REQUEST_ERROR_RE = re.compile(
+    r"(\b(?:http|httperror)[ \t]*400\b|\b(?:status|code|error)[ \t:=]+400\b|"
+    r"\bbad request\b|unsupported value|no such option)",
     re.I,
 )
 
@@ -147,8 +160,9 @@ def parse_sessions_output(text: str) -> list[dict]:
                 }
             )
             continue
-        if "|" in stripped and not stripped.startswith(("─", "┌", "└", "├", "+")):
-            cols = [c.strip() for c in stripped.strip("|").split("|")]
+        if ("|" in stripped or "│" in stripped) and not stripped.startswith(("─", "┌", "└", "├", "╭", "╰", "+")):
+            sep = "│" if "│" in stripped and "|" not in stripped else "|"
+            cols = [c.strip() for c in stripped.strip(sep).split(sep)]
             if len(cols) >= 2 and cols[0].lower() not in ("name", "session", "id"):
                 name = cols[0]
                 if name and name not in seen:
@@ -219,6 +233,9 @@ class ColabClient:
             "sessions": sessions,
         }
 
+    def capabilities(self) -> CliCapabilities:
+        return probe_cli_capabilities(self.colab_bin)
+
     def create_session(
         self,
         name: str,
@@ -226,29 +243,35 @@ class ColabClient:
         high_mem: bool = False,
         timeout: int = 120,
     ) -> dict:
-        args = ["new", "-s", name]
-        tier = accelerator.strip()
-        upper = tier.upper()
-        lower = tier.lower()
-        if upper in VALID_GPUS:
-            args.extend(["--gpu", upper])
-        elif lower in VALID_TPUS:
-            args.extend(["--tpu", lower])
-        elif upper != "CPU":
-            raise ValueError(f"unsupported accelerator: {accelerator}")
-        if high_mem and upper in ("CPU", "T4", "A100"):
+        clean_name = validate_session_name(name)
+        caps = self.capabilities()
+        canon = validate_runtime_request([accelerator], high_mem=high_mem, cli_caps=caps)[0]
+        spec = caps.specs[canon]
+        args = ["new", "-s", clean_name]
+        if spec.cli_flag:
+            args.extend([spec.cli_flag, canon])
+        if high_mem and spec.supports_high_mem:
             args.append("--high-mem")
         res = self._run(args, timeout=timeout)
         combined = res.combined
         is_quota = (not res.ok) and bool(QUOTA_ERROR_RE.search(combined))
         is_auth = (not res.ok) and bool(AUTH_ERROR_RE.search(combined))
         is_capacity = (not res.ok) and (not is_quota) and (not is_auth) and bool(CAPACITY_ERROR_RE.search(combined))
+        is_invalid = (
+            (not res.ok)
+            and (not is_quota)
+            and (not is_auth)
+            and (not is_capacity)
+            and bool(INVALID_REQUEST_ERROR_RE.search(combined))
+        )
         return {
             "ok": res.ok,
             "returncode": res.returncode,
-            "session": name,
-            "accelerator": upper if upper in VALID_GPUS or upper == "CPU" else lower,
+            "session": clean_name,
+            "accelerator": canon,
+            "high_mem": high_mem,
             "capacity_limited": is_capacity,
+            "invalid_request": is_invalid,
             "quota_exceeded": is_quota,
             "auth_required": is_auth,
             "timed_out": res.returncode == 124,
@@ -256,8 +279,10 @@ class ColabClient:
         }
 
     def stop_session(self, name: str, timeout: int = 60) -> dict:
-        res = self._run(["stop", "-s", name], timeout=timeout)
-        return {"ok": res.ok, "session": name, "output": res.combined[:400]}
+        clean_name = validate_existing_session_arg(name)
+        res = self._run(["stop", "-s", clean_name], timeout=timeout)
+        return {"ok": res.ok, "session": clean_name, "output": res.combined[:400]}
 
     def exec_python(self, session: str, code: str, timeout: int = 45) -> CommandResult:
-        return self._run(["exec", "-s", session, "--timeout", str(timeout)], timeout=timeout + 15, stdin_text=code)
+        clean_session = validate_existing_session_arg(session)
+        return self._run(["exec", "-s", clean_session, "--timeout", str(timeout)], timeout=timeout + 15, stdin_text=code)

@@ -3,6 +3,7 @@
 import random
 import time
 
+from fornax.capabilities import validate_runtime_request, validate_session_name
 from fornax.colab_client import ColabClient
 from fornax.jobs import FornaxStore
 
@@ -17,10 +18,10 @@ def wait_for_runtime(
     poll_interval_sec: int = 45,
     sleep_fn=time.sleep,
 ) -> dict:
-    """Poll Colab until one of the requested accelerator tiers allocates, failing fast on non-capacity errors."""
-    ordered_tiers = [t.strip() for t in tiers if t.strip()]
-    if not ordered_tiers:
-        raise ValueError("at least one accelerator tier is required")
+    """Poll Colab until one of the requested accelerator tiers allocates, failing fast on invalid or non-capacity errors."""
+    clean_session = validate_session_name(session_name)
+    cli_caps = client.capabilities() if hasattr(client, "capabilities") else None
+    ordered_tiers = validate_runtime_request(tiers, high_mem=high_mem, cli_caps=cli_caps)
     started = time.monotonic()
     attempts: list[dict] = []
     attempt_num = 0
@@ -28,11 +29,11 @@ def wait_for_runtime(
     existing = client.list_sessions()
     if existing.get("ok"):
         for sess in existing.get("sessions") or []:
-            if sess.get("name") == session_name and sess.get("status") != "stopped":
+            if sess.get("name") == clean_session and sess.get("status") != "stopped":
                 return {
                     "allocated": True,
                     "reused": True,
-                    "session": session_name,
+                    "session": clean_session,
                     "accelerator": sess.get("accelerator") or "CPU",
                     "wait_sec": 0.0,
                     "attempts": attempts,
@@ -49,18 +50,18 @@ def wait_for_runtime(
                     "attempts": attempts,
                 }
             t0 = time.monotonic()
-            res = client.create_session(session_name, accelerator=tier, high_mem=high_mem)
+            res = client.create_session(clean_session, accelerator=tier, high_mem=high_mem)
             elapsed = time.monotonic() - started
 
             if res.get("timed_out"):
                 check = client.list_sessions()
                 if check.get("ok"):
                     for sess in check.get("sessions") or []:
-                        if sess.get("name") == session_name and sess.get("status") != "stopped":
-                            store.record_capacity_event(tier, True, False, wait_sec=elapsed, session_name=session_name, note="allocated_after_timeout")
+                        if sess.get("name") == clean_session and sess.get("status") != "stopped":
+                            store.record_capacity_event(tier, True, False, wait_sec=elapsed, session_name=clean_session, note="allocated_after_timeout")
                             return {
                                 "allocated": True,
-                                "session": session_name,
+                                "session": clean_session,
                                 "accelerator": sess.get("accelerator") or tier,
                                 "wait_sec": round(elapsed, 1),
                                 "attempts": attempts,
@@ -72,7 +73,7 @@ def wait_for_runtime(
                     success=res["ok"],
                     capacity_limited=bool(res.get("capacity_limited")),
                     wait_sec=elapsed if res["ok"] else (time.monotonic() - t0),
-                    session_name=session_name,
+                    session_name=clean_session,
                     note=res["output"][:200] if not res["ok"] else "allocated",
                 )
             attempts.append(
@@ -81,13 +82,14 @@ def wait_for_runtime(
                     "tier": tier,
                     "ok": res["ok"],
                     "capacity_limited": bool(res.get("capacity_limited")),
+                    "invalid_request": bool(res.get("invalid_request")),
                     "elapsed_sec": round(elapsed, 1),
                 }
             )
             if res["ok"]:
                 return {
                     "allocated": True,
-                    "session": session_name,
+                    "session": clean_session,
                     "accelerator": res["accelerator"],
                     "wait_sec": round(elapsed, 1),
                     "attempts": attempts,
@@ -105,6 +107,19 @@ def wait_for_runtime(
                     "allocated": False,
                     "quota_exceeded": True,
                     "error": res["output"],
+                    "wait_sec": round(elapsed, 1),
+                    "attempts": attempts,
+                }
+            if res.get("invalid_request"):
+                return {
+                    "allocated": False,
+                    "invalid_request": True,
+                    "error": res["output"],
+                    "hint": (
+                        f"Colab rejected the request for {tier} with HTTP 400. "
+                        "Inspect fornax_capabilities and verify parameters or account tier eligibility "
+                        "before assuming temporary GPU unavailability."
+                    ),
                     "wait_sec": round(elapsed, 1),
                     "attempts": attempts,
                 }

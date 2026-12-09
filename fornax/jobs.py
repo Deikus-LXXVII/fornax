@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from fornax.capabilities import CapabilityValidationError, validate_existing_session_arg
 from fornax.colab_client import ColabClient, scrub_colab_output
 from fornax.telemetry import build_vm_probe_script, parse_training_progress, parse_vm_probe_output
 
@@ -439,6 +440,31 @@ class FornaxStore:
         return self.get_job(job_id)
 
 
+def verify_active_session(client: ColabClient, session_name: str) -> str:
+    clean_session = validate_existing_session_arg(session_name)
+    listed = client.list_sessions()
+    if listed.get("ok"):
+        active = sorted(
+            s["name"]
+            for s in (listed.get("sessions") or [])
+            if s.get("name") and s.get("status") != "stopped"
+        )
+        if clean_session not in active:
+            raise CapabilityValidationError(
+                code="session_not_found",
+                message=f"active Colab session {clean_session!r} does not exist",
+                invalid_field="session",
+                requested=clean_session,
+                allowed=active,
+                hint=(
+                    f"Active sessions: {', '.join(active)}. Allocate one first with fornax_wait_gpu."
+                    if active
+                    else "No active Colab sessions exist. Allocate one first with fornax_wait_gpu."
+                ),
+            )
+    return clean_session
+
+
 def launch_detached_job(
     client: ColabClient,
     store: FornaxStore,
@@ -451,7 +477,26 @@ def launch_detached_job(
     done_marker: str = "",
     auto_stop: bool = False,
 ) -> dict:
-    """Launch a detached shell command inside a Colab VM with safe quoting and per-job markers."""
+    """Launch a detached shell command inside a verified active Colab VM with safe quoting and per-job markers."""
+    clean_session = verify_active_session(client, session_name)
+    if not isinstance(name, str) or not name.strip():
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message="job name must be a non-empty string",
+            invalid_field="name",
+            requested=name,
+            allowed="non-empty string",
+            hint="Provide a short descriptive job name such as 'train-lora'.",
+        )
+    if not isinstance(command, str) or not command.strip():
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message="command must be a non-empty string",
+            invalid_field="command",
+            requested=command,
+            allowed="non-empty shell command string",
+            hint="Provide the shell command to run inside the Colab VM.",
+        )
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     safe_slug = SAFE_SLUG_RE.sub("_", name).strip("_") or job_id
     log_target = log_path or f"/content/{safe_slug}.log"
@@ -479,12 +524,12 @@ def launch_detached_job(
         "proc = subprocess.Popen(['bash', '-lc', script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)\n"
         f"print(json.dumps({{'pid': proc.pid, 'log_path': {log_target!r}}}))\n"
     )
-    res = client.exec_python(session_name, launcher, timeout=45)
+    res = client.exec_python(clean_session, launcher, timeout=45)
     if not res.ok:
-        raise RuntimeError(f"failed to launch detached job on {session_name}: {res.combined[:400]}")
+        raise RuntimeError(f"failed to launch detached job on {clean_session}: {res.combined[:400]}")
     job = store.create_job(
-        name=name,
-        session_name=session_name,
+        name=name.strip(),
+        session_name=clean_session,
         command=command,
         progress_path=progress_path,
         log_path=log_target,
@@ -518,7 +563,10 @@ def poll_cluster_once(client: ColabClient, store: FornaxStore) -> dict:
             sname = s["name"]
             sjobs = jobs_by_session.get(sname) or []
             script = build_vm_probe_script(jobs=sjobs)
-            res = client.exec_python(sname, script, timeout=40)
+            try:
+                res = client.exec_python(sname, script, timeout=40)
+            except CapabilityValidationError:
+                continue
             if res.ok:
                 parsed = parse_vm_probe_output(res.stdout)
                 if parsed:

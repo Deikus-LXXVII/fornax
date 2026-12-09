@@ -7,7 +7,14 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from fornax.capabilities import (
+    CapabilityValidationError,
+    default_cli_capabilities,
+    parse_colab_new_help,
+    validate_runtime_request,
+)
 from fornax.colab_client import (
+    ColabClient,
     CommandResult,
     parse_sessions_output,
     parse_usage_output,
@@ -23,13 +30,18 @@ from fornax.waiter import wait_for_runtime
 
 
 class FakeColabClient:
-    def __init__(self, create_seq=None, sessions=None, probe_payload=None, sessions_ok=True, stop_ok=True):
+    def __init__(self, create_seq=None, sessions=None, probe_payload=None, sessions_ok=True, stop_ok=True, cli_caps=None):
         self.create_seq = list(create_seq or [])
         self.sessions = list(sessions or [])
         self.probe_payload = probe_payload or {}
         self.sessions_ok = sessions_ok
         self.stop_ok = stop_ok
         self.stopped: list[str] = []
+        self.create_calls: list[tuple[str, str, bool]] = []
+        self._cli_caps = cli_caps or default_cli_capabilities("fake-colab")
+
+    def capabilities(self):
+        return self._cli_caps
 
     def usage(self, timeout: int = 30) -> dict:
         return {
@@ -47,6 +59,7 @@ class FakeColabClient:
         return {"ok": True, "count": len(self.sessions), "sessions": list(self.sessions)}
 
     def create_session(self, name: str, accelerator: str = "T4", high_mem: bool = False, timeout: int = 120) -> dict:
+        self.create_calls.append((name, accelerator, high_mem))
         if self.create_seq:
             return self.create_seq.pop(0)
         return {
@@ -199,6 +212,12 @@ class FornaxTests(unittest.TestCase):
             req = urllib.request.Request(f"{base}/api/overview", headers={"Authorization": "Bearer dash-tok"})
             with urllib.request.urlopen(req, timeout=5) as r:
                 self.assertEqual(r.status, 200)
+            req_caps = urllib.request.Request(f"{base}/api/capabilities", headers={"Authorization": "Bearer dash-tok"})
+            with urllib.request.urlopen(req_caps, timeout=5) as r:
+                caps_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(r.status, 200)
+                self.assertIn("G4", caps_data["single_shape_tiers"])
+                self.assertIn("A100", caps_data["high_mem_supported_tiers"])
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -210,7 +229,266 @@ class FornaxTests(unittest.TestCase):
         init = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "fornax")
         listed = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        self.assertEqual(len(listed["result"]["tools"]), 8)
+        tools = listed["result"]["tools"]
+        self.assertEqual(len(tools), 9)
+        for tool in tools:
+            self.assertFalse(tool["inputSchema"].get("additionalProperties", True), tool["name"])
+
+    def test_capability_guard_blocks_invalid_flags_resources_and_params(self):
+        client = FakeColabClient(
+            sessions=[{"name": "live-a100", "accelerator": "A100", "status": "running", "details": "GPU A100"}]
+        )
+
+        resp_g4_hm = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_wait_gpu",
+                    "arguments": {"session": "train-g4", "tiers": ["G4"], "high_mem": True},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_g4_hm["result"]["isError"])
+        err_g4 = json.loads(resp_g4_hm["result"]["content"][0]["text"])
+        self.assertEqual(err_g4["code"], "unsupported_flag_for_accelerator")
+        self.assertEqual(err_g4["invalid_field"], "high_mem")
+        self.assertEqual(client.create_calls, [])
+
+        with self.assertRaises(CapabilityValidationError) as ctx_mixed:
+            validate_runtime_request(["G4", "A100"], high_mem=True)
+        self.assertEqual(ctx_mixed.exception.code, "unsupported_flag_for_accelerator")
+
+        self.assertEqual(validate_runtime_request(["a100", "T4", "cpu"], high_mem=True), ["A100", "T4", "CPU"])
+
+        resp_unknown_gpu = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_wait_gpu",
+                    "arguments": {"session": "train-x", "tiers": ["RTX5090"]},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_unknown_gpu["result"]["isError"])
+        self.assertEqual(json.loads(resp_unknown_gpu["result"]["content"][0]["text"])["code"], "unknown_accelerator")
+        self.assertEqual(client.create_calls, [])
+
+        resp_extra_param = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_wait_gpu",
+                    "arguments": {"session": "train-g4", "tiers": ["G4"], "gpu_count": 2},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_extra_param["result"]["isError"])
+        err_extra = json.loads(resp_extra_param["result"]["content"][0]["text"])
+        self.assertEqual(err_extra["code"], "unknown_parameter")
+        self.assertEqual(err_extra["invalid_field"], "gpu_count")
+
+        resp_bad_type = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_capacity",
+                    "arguments": {"hours": True},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_bad_type["result"]["isError"])
+        self.assertEqual(json.loads(resp_bad_type["result"]["content"][0]["text"])["code"], "invalid_parameter_type")
+
+        resp_bad_session = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_wait_gpu",
+                    "arguments": {"session": "--evil", "tiers": ["G4"]},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_bad_session["result"]["isError"])
+        self.assertEqual(json.loads(resp_bad_session["result"]["content"][0]["text"])["code"], "invalid_parameter_value")
+
+        resp_no_sess = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_launch_job",
+                    "arguments": {"session": "ghost-vm", "name": "j1", "command": "echo hi"},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_no_sess["result"]["isError"])
+        err_no_sess = json.loads(resp_no_sess["result"]["content"][0]["text"])
+        self.assertEqual(err_no_sess["code"], "session_not_found")
+        self.assertEqual(err_no_sess["allowed"], ["live-a100"])
+
+        resp_stop_flag = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_stop_session",
+                    "arguments": {"session": "--evil"},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertTrue(resp_stop_flag["result"]["isError"])
+        self.assertEqual(json.loads(resp_stop_flag["result"]["content"][0]["text"])["code"], "invalid_parameter_value")
+
+        client.sessions = []
+        resp_stop_direct = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_stop_session",
+                    "arguments": {"session": "my session"},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertFalse(resp_stop_direct["result"].get("isError", False))
+        self.assertEqual(client.stopped, ["my session"])
+
+        odd_client = FakeColabClient(
+            sessions=[
+                {"name": "my session", "accelerator": "G4", "status": "running", "details": "GPU G4"},
+                {"name": "_tmp", "accelerator": "L4", "status": "running", "details": "GPU L4"},
+            ]
+        )
+        poll_odd = poll_cluster_once(odd_client, self.store)
+        self.assertEqual(poll_odd["active_sessions"], 2)
+
+        box_sessions = parse_sessions_output("│ train-box │ G4 │ running │")
+        self.assertEqual(len(box_sessions), 1)
+        self.assertEqual(box_sessions[0]["name"], "train-box")
+        self.assertEqual(box_sessions[0]["accelerator"], "G4")
+
+        resp_float_null = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 171,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_job_status",
+                    "arguments": {"job_id": None, "refresh": False},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertFalse(resp_float_null["result"].get("isError", False))
+
+        resp_float_int = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 172,
+                "method": "tools/call",
+                "params": {
+                    "name": "fornax_capacity",
+                    "arguments": {"hours": 24.0},
+                },
+            },
+            client=client,
+            store=self.store,
+        )
+        self.assertFalse(resp_float_int["result"].get("isError", False))
+
+        old_cli_help = """
+        Usage: colab new [OPTIONS]
+        │ --session -s <str> Session name │
+        │ --gpu <str> GPU accelerator variant. Supported: T4, L4, A100. If omitted (along with --tpu), CPU. │
+        │ --tpu <str> TPU accelerator variant. Supported: V5E1. │
+        │ --high-mem <bool> High RAM │
+        """
+        old_caps = parse_colab_new_help(old_cli_help, colab_bin="/fake/colab")
+        self.assertTrue(old_caps.probed)
+        self.assertNotIn("G4", old_caps.supported_accelerators)
+        self.assertIn("v5e1", old_caps.supported_accelerators)
+        with self.assertRaises(CapabilityValidationError) as ctx_old:
+            validate_runtime_request(["G4"], cli_caps=old_caps)
+        self.assertEqual(ctx_old.exception.code, "unknown_accelerator")
+
+        future_cli_help = """
+        Usage: colab new [OPTIONS]
+        │ --gpu <str> Supported: T4, G4, B200. │
+        │ --high-mem <bool> High RAM │
+        """
+        future_caps = parse_colab_new_help(future_cli_help, colab_bin="/fake/colab")
+        self.assertEqual(validate_runtime_request(["b200"], cli_caps=future_caps), ["B200"])
+        future_client = FakeColabClient(cli_caps=future_caps)
+        future_tools = handle_request({"jsonrpc": "2.0", "id": 173, "method": "tools/list"}, client=future_client)["result"]["tools"]
+        wait_tool = next(t for t in future_tools if t["name"] == "fornax_wait_gpu")
+        self.assertIn("B200", wait_tool["inputSchema"]["properties"]["tiers"]["items"]["enum"])
+
+        bad_400_client = FakeColabClient(
+            create_seq=[
+                {
+                    "ok": False,
+                    "returncode": 1,
+                    "session": "s400",
+                    "accelerator": "H100",
+                    "capacity_limited": False,
+                    "invalid_request": True,
+                    "quota_exceeded": False,
+                    "auth_required": False,
+                    "timed_out": False,
+                    "output": "HTTP 400 Bad Request",
+                }
+            ]
+        )
+        res_400 = wait_for_runtime(bad_400_client, self.store, "s400", ["H100"], max_wait_sec=60, poll_interval_sec=5, sleep_fn=lambda _: None)
+        self.assertFalse(res_400["allocated"])
+        self.assertTrue(res_400["invalid_request"])
+        self.assertIn("fornax_capabilities", res_400["hint"])
+        self.assertNotIn("H100", {t["accelerator"] for t in self.store.capacity_summary(hours=24)["tiers"]})
+
+        caps_resp = handle_request(
+            {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "fornax_capabilities", "arguments": {}}},
+            client=client,
+            store=self.store,
+        )
+        self.assertFalse(caps_resp["result"].get("isError", False))
+        caps_json = json.loads(caps_resp["result"]["content"][0]["text"])
+        self.assertIn("G4", caps_json["single_shape_tiers"])
+        self.assertEqual(caps_json["high_mem_supported_tiers"], ["A100", "CPU", "T4"])
+
+        real_client = ColabClient(colab_bin="/nonexistent/colab-bin-for-test")
+        with self.assertRaises(CapabilityValidationError) as ctx_direct:
+            real_client.create_session("s-g4", accelerator="G4", high_mem=True)
+        self.assertEqual(ctx_direct.exception.code, "unsupported_flag_for_accelerator")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import shutil
 import sys
 
 from fornax import __version__, updater
+from fornax.capabilities import CapabilityValidationError, validate_existing_session_arg
 from fornax.colab_client import ColabClient
 from fornax.config import DEFAULT_API_URL, FornaxConfig
 from fornax.daemon import build_overview, run_daemon
@@ -19,6 +20,7 @@ def cmd_doctor(args):
     client = ColabClient(cfg.colab_bin)
     colab_exists = bool(shutil.which(cfg.colab_bin) or (cfg.colab_bin != "colab"))
     usage = client.usage() if colab_exists else {"ok": False, "error": "colab CLI not found"}
+    caps = client.capabilities().to_dict() if colab_exists else None
     print(
         json.dumps(
             {
@@ -28,12 +30,19 @@ def cmd_doctor(args):
                 "colab_bin": cfg.colab_bin,
                 "colab_ready": bool(usage.get("ok")),
                 "balance_cu": usage.get("balance_cu"),
+                "capabilities": caps,
                 "error": usage.get("error"),
             },
             ensure_ascii=False,
             indent=2,
         )
     )
+
+
+def cmd_capabilities(args):
+    cfg = FornaxConfig()
+    client = ColabClient(cfg.colab_bin)
+    print(json.dumps(client.capabilities().to_dict(), ensure_ascii=False, indent=2))
 
 
 def cmd_setup_mcp(args):
@@ -74,7 +83,12 @@ def cmd_wait(args):
     cfg = FornaxConfig()
     client = ColabClient(cfg.colab_bin)
     store = FornaxStore(cfg.db_path)
-    tiers = [args.gpu] + [t.strip() for t in (args.fallback or "").split(",") if t.strip()]
+    if args.fallback is None:
+        default_fb = "A100,T4" if args.high_mem else "A100,L4,T4"
+        raw_fb = default_fb
+    else:
+        raw_fb = args.fallback
+    tiers = [args.gpu] + [t.strip() for t in raw_fb.split(",") if t.strip()]
     try:
         res = wait_for_runtime(
             client,
@@ -139,7 +153,8 @@ def cmd_capacity(args):
 def cmd_stop(args):
     cfg = FornaxConfig()
     client = ColabClient(cfg.colab_bin)
-    res = client.stop_session(args.session)
+    clean_session = validate_existing_session_arg(args.session)
+    res = client.stop_session(clean_session)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if res.get("ok") else 1)
 
@@ -168,6 +183,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("doctor", help="check colab CLI readiness and compute-unit balance").set_defaults(fn=cmd_doctor)
+    sub.add_parser("capabilities", help="show supported Colab accelerators, VRAM, and valid flag rules").set_defaults(fn=cmd_capabilities)
 
     p_mcp_cfg = sub.add_parser("setup-mcp", help="print MCP config for coding agents")
     p_mcp_cfg.add_argument("--client", choices=("generic", "claude", "codex"), default="generic")
@@ -184,7 +200,7 @@ def main():
     p_wait = sub.add_parser("wait", help="wait for a Colab GPU/TPU runtime with ordered fallback")
     p_wait.add_argument("-s", "--session", required=True)
     p_wait.add_argument("--gpu", default="G4", help="primary accelerator tier (H100/G4/A100/L4/T4/CPU/v5e1/v6e1)")
-    p_wait.add_argument("--fallback", default="A100,L4,T4", help="comma-separated fallback tiers")
+    p_wait.add_argument("--fallback", default=None, help="comma-separated fallback tiers (defaults to A100,T4 with --high-mem, else A100,L4,T4)")
     p_wait.add_argument("--high-mem", action="store_true")
     p_wait.add_argument("--max-wait", type=int, default=1800)
     p_wait.add_argument("--interval", type=int, default=45)
@@ -227,7 +243,11 @@ def main():
     p_upd.set_defaults(fn=cmd_update)
 
     args = parser.parse_args()
-    args.fn(args)
+    try:
+        args.fn(args)
+    except CapabilityValidationError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2), file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

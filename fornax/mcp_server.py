@@ -1,9 +1,16 @@
 """Stdio MCP server exposing Google Colab orchestration, GPU waiting, and live monitoring to agents."""
 
+import copy
 import json
 import sys
 
 from fornax import __version__
+from fornax.capabilities import (
+    CANONICAL_ACCELERATOR_LIST,
+    CapabilityValidationError,
+    validate_existing_session_arg,
+    validate_tool_arguments,
+)
 from fornax.colab_client import ColabClient
 from fornax.config import FornaxConfig
 from fornax.daemon import build_overview
@@ -15,6 +22,18 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
     {
+        "name": "fornax_capabilities",
+        "description": (
+            "Return supported Google Colab accelerators, VRAM, valid CLI flags (which tiers support high_mem vs single-shape tiers like G4/H100/L4), "
+            "and strict tool parameter rules. Call before requesting unfamiliar hardware."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "fornax_overview",
         "description": "Return current Colab compute-unit balance, active VM telemetry, running jobs, and 7-day GPU capacity summary.",
         "inputSchema": {
@@ -22,12 +41,13 @@ TOOLS = [
             "properties": {
                 "refresh": {"type": "boolean", "default": False, "description": "Poll live Colab VMs before returning"},
             },
+            "additionalProperties": False,
         },
     },
     {
         "name": "fornax_usage",
         "description": "Check live Google Colab compute-unit balance, active assignments, and hourly rates.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "fornax_sessions",
@@ -37,42 +57,54 @@ TOOLS = [
             "properties": {
                 "refresh": {"type": "boolean", "default": True},
             },
+            "additionalProperties": False,
         },
     },
     {
         "name": "fornax_wait_gpu",
-        "description": "Allocate a Colab runtime, waiting with fallback tiers if scarce GPUs (H100/G4/A100) are busy.",
+        "description": (
+            "Allocate a Colab runtime, waiting with fallback tiers if scarce GPUs are busy. "
+            "Validates accelerators and flags before calling Colab: high_mem=true is ONLY valid for CPU, T4, and A100 "
+            "(G4, H100, L4, v5e1, and v6e1 use a single fixed shape and reject --high-mem)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "session": {"type": "string", "description": "Unique session name"},
+                "session": {"type": "string", "minLength": 1, "description": "Unique alphanumeric session name"},
                 "tiers": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Ordered accelerator preference, e.g. ['G4', 'A100', 'L4']",
+                    "minItems": 1,
+                    "items": {"type": "string", "enum": list(CANONICAL_ACCELERATOR_LIST)},
+                    "description": "Ordered supported accelerator preference, e.g. ['G4', 'A100', 'L4']",
                 },
-                "high_mem": {"type": "boolean", "default": False},
+                "high_mem": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Request High-RAM machine shape (valid ONLY for CPU, T4, A100; rejected for G4, H100, L4, v5e1, v6e1).",
+                },
                 "max_wait_sec": {"type": "integer", "default": 900, "minimum": 10, "maximum": 14400},
                 "poll_interval_sec": {"type": "integer", "default": 45, "minimum": 10, "maximum": 300},
             },
             "required": ["session", "tiers"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "fornax_launch_job",
-        "description": "Launch a detached training or inference command on a Colab session and register progress monitoring.",
+        "description": "Launch a detached training or inference command on an existing active Colab session and register progress monitoring.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "session": {"type": "string"},
-                "name": {"type": "string"},
-                "command": {"type": "string"},
+                "session": {"type": "string", "minLength": 1},
+                "name": {"type": "string", "minLength": 1},
+                "command": {"type": "string", "minLength": 1},
                 "progress_path": {"type": "string", "default": ""},
                 "log_path": {"type": "string", "default": ""},
                 "proc_pattern": {"type": "string", "default": ""},
                 "auto_stop": {"type": "boolean", "default": False},
             },
             "required": ["session", "name", "command"],
+            "additionalProperties": False,
         },
     },
     {
@@ -84,6 +116,7 @@ TOOLS = [
                 "job_id": {"type": "string", "default": ""},
                 "refresh": {"type": "boolean", "default": True},
             },
+            "additionalProperties": False,
         },
     },
     {
@@ -91,8 +124,9 @@ TOOLS = [
         "description": "Stop an active Google Colab session to stop compute-unit billing.",
         "inputSchema": {
             "type": "object",
-            "properties": {"session": {"type": "string"}},
+            "properties": {"session": {"type": "string", "minLength": 1}},
             "required": ["session"],
+            "additionalProperties": False,
         },
     },
     {
@@ -103,19 +137,37 @@ TOOLS = [
             "properties": {
                 "hours": {"type": "integer", "default": 168, "minimum": 1, "maximum": 2160},
             },
+            "additionalProperties": False,
         },
     },
 ]
 
+TOOL_BY_NAME: dict[str, dict] = {tool["name"]: tool for tool in TOOLS}
+
 
 def call_tool(name: str, arguments: dict, cfg: FornaxConfig | None = None, client: ColabClient | None = None, store: FornaxStore | None = None) -> dict:
+    tool_schema = TOOL_BY_NAME.get(name)
+    if tool_schema is None:
+        raise CapabilityValidationError(
+            code="unknown_tool",
+            message=f"unknown tool: {name!r}",
+            invalid_field="name",
+            requested=name,
+            allowed=sorted(TOOL_BY_NAME.keys()),
+            hint=f"Call one of the supported tools: {', '.join(sorted(TOOL_BY_NAME.keys()))}.",
+        )
+    args = validate_tool_arguments(tool_schema, arguments)
+
     cfg = cfg or FornaxConfig()
     client = client or ColabClient(cfg.colab_bin)
     owned_store = store is None
     st = store or FornaxStore(cfg.db_path)
     try:
-        if name == "fornax_overview":
-            if arguments.get("refresh"):
+        if name == "fornax_capabilities":
+            caps = client.capabilities() if hasattr(client, "capabilities") else ColabClient(cfg.colab_bin).capabilities()
+            data = caps.to_dict()
+        elif name == "fornax_overview":
+            if args.get("refresh"):
                 poll_cluster_once(client, st)
             data = build_overview(st)
         elif name == "fornax_usage":
@@ -123,18 +175,18 @@ def call_tool(name: str, arguments: dict, cfg: FornaxConfig | None = None, clien
             if data.get("ok"):
                 st.record_usage(data)
         elif name == "fornax_sessions":
-            if arguments.get("refresh", True):
+            if args.get("refresh", True):
                 poll_cluster_once(client, st)
             data = {"sessions": st.list_sessions(active_only=True)}
         elif name == "fornax_wait_gpu":
-            max_wait = max(10, min(int(arguments.get("max_wait_sec", 900)), 14400))
-            poll_int = max(10, min(int(arguments.get("poll_interval_sec", 45)), 300))
+            max_wait = args.get("max_wait_sec", 900)
+            poll_int = args.get("poll_interval_sec", 45)
             data = wait_for_runtime(
                 client,
                 st,
-                session_name=str(arguments["session"]),
-                tiers=list(arguments["tiers"]),
-                high_mem=bool(arguments.get("high_mem", False)),
+                session_name=args["session"],
+                tiers=list(args["tiers"]),
+                high_mem=args.get("high_mem", False),
                 max_wait_sec=max_wait,
                 poll_interval_sec=poll_int,
             )
@@ -142,23 +194,24 @@ def call_tool(name: str, arguments: dict, cfg: FornaxConfig | None = None, clien
             data = launch_detached_job(
                 client,
                 st,
-                session_name=str(arguments["session"]),
-                name=str(arguments["name"]),
-                command=str(arguments["command"]),
-                progress_path=str(arguments.get("progress_path") or ""),
-                log_path=str(arguments.get("log_path") or ""),
-                proc_pattern=str(arguments.get("proc_pattern") or ""),
-                auto_stop=bool(arguments.get("auto_stop", False)),
+                session_name=args["session"],
+                name=args["name"],
+                command=args["command"],
+                progress_path=args.get("progress_path") or "",
+                log_path=args.get("log_path") or "",
+                proc_pattern=args.get("proc_pattern") or "",
+                auto_stop=args.get("auto_stop", False),
             )
         elif name == "fornax_job_status":
-            if arguments.get("refresh", True):
+            if args.get("refresh", True):
                 poll_cluster_once(client, st)
-            jid = str(arguments.get("job_id") or "").strip()
+            jid = (args.get("job_id") or "").strip()
             data = st.get_job(jid) if jid else {"jobs": st.list_jobs()}
         elif name == "fornax_stop_session":
-            data = client.stop_session(str(arguments["session"]))
+            clean_session = validate_existing_session_arg(args["session"])
+            data = client.stop_session(clean_session)
         elif name == "fornax_capacity":
-            data = st.capacity_summary(hours=int(arguments.get("hours", 168)))
+            data = st.capacity_summary(hours=args.get("hours", 168))
         else:
             raise ValueError(f"unknown tool: {name}")
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}]}
@@ -188,12 +241,35 @@ def handle_request(msg, cfg: FornaxConfig | None = None, client: ColabClient | N
             },
         }
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        tools = copy.deepcopy(TOOLS)
+        active_client = client or ColabClient((cfg or FornaxConfig()).colab_bin)
+        if hasattr(active_client, "capabilities"):
+            supported = active_client.capabilities().ordered_supported_names()
+            for tool in tools:
+                if tool["name"] == "fornax_wait_gpu":
+                    tool["inputSchema"]["properties"]["tiers"]["items"]["enum"] = supported
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}}
     if method == "tools/call":
         params = msg.get("params") or {}
         try:
-            result = call_tool(params.get("name", ""), params.get("arguments") or {}, cfg=cfg, client=client, store=store)
+            raw_args = params.get("arguments")
+            result = call_tool(
+                params.get("name", ""),
+                {} if raw_args is None else raw_args,
+                cfg=cfg,
+                client=client,
+                store=store,
+            )
             return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except CapabilityValidationError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(exc.to_dict(), ensure_ascii=False, indent=2)}],
+                    "isError": True,
+                },
+            }
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",

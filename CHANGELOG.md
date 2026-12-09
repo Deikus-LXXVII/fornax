@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Add pre-flight capability registry and strict validator (`fornax/capabilities.py`): blocks nonexistent accelerators, invalid flag combinations (such as `--high-mem` on single-shape tiers `G4`, `H100`, `L4`, `v5e1`, `v6e1`), unknown MCP parameters (`additionalProperties: false`), invalid session names, and calls against nonexistent active sessions.
+- Dynamically probe installed `colab new --help` to match the local CLI's actual supported accelerators and flags.
+- Classify HTTP 400 responses separately as `invalid_request` so bad parameters are never misdiagnosed as temporary GPU congestion or account unavailability.
+- Add `fornax_capabilities` MCP tool (9 tools total), `fornax capabilities` CLI subcommand, and `GET /api/capabilities` daemon endpoint.
+
 ## 0.1.0
 
 - Initial public MIT release of **Fornax**.
