@@ -1,6 +1,9 @@
 import json
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -24,7 +27,7 @@ from fornax.daemon import PollLoop, make_handler
 from fornax.jobs import FornaxStore, launch_detached_job, poll_cluster_once
 from fornax.mcp_server import handle_request
 from fornax.metrics import render_prometheus_metrics
-from fornax.telemetry import parse_training_progress, parse_vm_probe_output
+from fornax.telemetry import build_vm_probe_script, parse_training_progress, parse_vm_probe_output
 from fornax.updater import parse_version
 from fornax.waiter import wait_for_runtime
 
@@ -489,6 +492,111 @@ class FornaxTests(unittest.TestCase):
         with self.assertRaises(CapabilityValidationError) as ctx_direct:
             real_client.create_session("s-g4", accelerator="G4", high_mem=True)
         self.assertEqual(ctx_direct.exception.code, "unsupported_flag_for_accelerator")
+
+    def test_job_liveness_regex_pid_tracking_and_grace_window(self):
+        client = FakeColabClient(
+            sessions=[{"name": "g4-vm", "accelerator": "G4", "status": "running", "details": "GPU G4"}]
+        )
+        with self.assertRaises(CapabilityValidationError) as ctx_rx:
+            launch_detached_job(client, self.store, "g4-vm", "bad-rx", "echo hi", proc_pattern="[unclosed")
+        self.assertEqual(ctx_rx.exception.invalid_field, "proc_pattern")
+
+        with self.assertRaises(CapabilityValidationError) as ctx_empty_match:
+            launch_detached_job(client, self.store, "g4-vm", "trailing-pipe", "echo hi", proc_pattern="train\\.py|")
+        self.assertEqual(ctx_empty_match.exception.invalid_field, "proc_pattern")
+
+        with self.assertRaises(CapabilityValidationError) as ctx_nested:
+            launch_detached_job(client, self.store, "g4-vm", "nested-q", "echo hi", proc_pattern="(a+)+$")
+        self.assertEqual(ctx_nested.exception.invalid_field, "proc_pattern")
+
+        job_no_pat = launch_detached_job(client, self.store, "g4-vm", "s2-v2-run", "bash /content/arachne_s2.sh", auto_stop=True)["job"]
+        self.assertEqual(job_no_pat["proc_pattern"], "")
+        self.assertEqual(job_no_pat["launcher_pid"], 4321)
+
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "arachne_s2.sh", "run (1).sh"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            probe_script = build_vm_probe_script(
+                [
+                    {"job_id": "j-regex", "launcher_pid": None, "proc_pattern": "train_s2|arachne_s2", "progress_path": "", "log_path": ""},
+                    {"job_id": "j-legacy-lit", "launcher_pid": None, "proc_pattern": "run (1).sh", "progress_path": "", "log_path": ""},
+                    {"job_id": "j-trailing-pipe", "launcher_pid": 99999999, "proc_pattern": "definitely_absent_xyz_999|", "progress_path": "", "log_path": ""},
+                    {"job_id": "j-pid", "launcher_pid": sleeper.pid, "proc_pattern": "not_started_yet", "progress_path": "", "log_path": ""},
+                    {"job_id": "j-dead", "launcher_pid": 99999999, "proc_pattern": "definitely_absent_xyz_999", "progress_path": "", "log_path": ""},
+                ]
+            )
+            proc = subprocess.run([sys.executable, "-c", probe_script], capture_output=True, text=True, check=True, timeout=15)
+            parsed = parse_vm_probe_output(proc.stdout)
+            self.assertIsNotNone(parsed)
+            self.assertTrue(parsed["jobs"]["j-regex"]["pattern_alive"])
+            self.assertTrue(parsed["jobs"]["j-regex"]["proc_alive"])
+            self.assertTrue(parsed["jobs"]["j-legacy-lit"]["pattern_alive"])
+            self.assertFalse(parsed["jobs"]["j-trailing-pipe"]["pattern_alive"])
+            self.assertFalse(parsed["jobs"]["j-trailing-pipe"]["proc_alive"])
+            self.assertTrue(parsed["jobs"]["j-pid"]["wrapper_alive"])
+            self.assertFalse(parsed["jobs"]["j-pid"]["pattern_alive"])
+            self.assertTrue(parsed["jobs"]["j-pid"]["proc_alive"])
+            self.assertFalse(parsed["jobs"]["j-dead"]["wrapper_alive"])
+            self.assertFalse(parsed["jobs"]["j-dead"]["proc_alive"])
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+        self.store.update_job_from_probe(
+            job_no_pat["job_id"],
+            {"proc_alive": False, "wrapper_alive": False, "pattern_alive": None, "progress_tail": [], "log_tail": []},
+            session_alive=True,
+        )
+        after_miss_1 = self.store.get_job(job_no_pat["job_id"])
+        self.assertEqual(after_miss_1["status"], "running")
+        self.assertEqual(after_miss_1["missed_probes"], 1)
+        self.assertFalse(after_miss_1["stop_pending"])
+
+        self.store.update_job_from_probe(
+            job_no_pat["job_id"],
+            {"proc_alive": False, "wrapper_alive": False, "pattern_alive": None, "progress_tail": [], "log_tail": []},
+            session_alive=True,
+        )
+        within_grace = self.store.get_job(job_no_pat["job_id"])
+        self.assertEqual(within_grace["status"], "running")
+        self.assertEqual(within_grace["missed_probes"], 2)
+        self.assertFalse(within_grace["stop_pending"])
+
+        self.store.update_job_from_probe(
+            job_no_pat["job_id"],
+            {"proc_alive": True, "wrapper_alive": True, "pattern_alive": None, "progress_tail": [], "log_tail": []},
+            session_alive=True,
+        )
+        recovered = self.store.get_job(job_no_pat["job_id"])
+        self.assertEqual(recovered["status"], "running")
+        self.assertEqual(recovered["missed_probes"], 0)
+
+        with self.store._lock:
+            self.store._con.execute(
+                "update jobs set created_at=? where job_id=?",
+                (time.time() - 120.0, job_no_pat["job_id"]),
+            )
+            self.store._con.commit()
+
+        self.store.update_job_from_probe(
+            job_no_pat["job_id"],
+            {"proc_alive": False, "wrapper_alive": False, "pattern_alive": None, "progress_tail": [], "log_tail": []},
+            session_alive=True,
+        )
+        self.assertEqual(self.store.get_job(job_no_pat["job_id"])["status"], "running")
+        self.store.update_job_from_probe(
+            job_no_pat["job_id"],
+            {"proc_alive": False, "wrapper_alive": False, "pattern_alive": None, "progress_tail": [], "log_tail": []},
+            session_alive=True,
+        )
+        after_grace_2 = self.store.get_job(job_no_pat["job_id"])
+        self.assertEqual(after_grace_2["status"], "failed")
+        self.assertTrue(after_grace_2["stop_pending"])
+        self.assertIn("process_exited_without_marker", after_grace_2["alerts"])
 
 
 if __name__ == "__main__":

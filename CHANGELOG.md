@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Fix premature VM auto-stop caused by literal substring matching on `proc_pattern` and single-poll misses:
+  - Track the launched wrapper process PID/PGID (`launcher_pid`) automatically as the authoritative liveness signal (works during setup phases like `rclone`/`pip` and when `proc_pattern` is omitted).
+  - Match `proc_pattern` as a regular expression (`re.search(..., re.I)`, validated pre-flight) instead of literal substring (`pat in ln`), and stop defaulting empty `proc_pattern` to the job slug.
+  - Require 2 consecutive missed probes after a 90 s startup grace window before declaring an unmarked process dead; treat `ps` failures as unknown (`None`) instead of dead (`False`).
+  - Keep immediate `auto_stop` on explicit `__FORNAX_DONE__` and `__FORNAX_FAILED__` markers.
+
 ## 0.2.0
 
 - Add pre-flight capability registry and strict validator (`fornax/capabilities.py`): blocks nonexistent accelerators, invalid flag combinations (such as `--high-mem` on single-shape tiers `G4`, `H100`, `L4`, `v5e1`, `v6e1`), unknown MCP parameters (`additionalProperties: false`), invalid session names, and calls against nonexistent active sessions.

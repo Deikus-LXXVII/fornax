@@ -9,11 +9,17 @@ import time
 import uuid
 from pathlib import Path
 
-from fornax.capabilities import CapabilityValidationError, validate_existing_session_arg
+from fornax.capabilities import (
+    CapabilityValidationError,
+    validate_existing_session_arg,
+    validate_proc_pattern,
+)
 from fornax.colab_client import ColabClient, scrub_colab_output
 from fornax.telemetry import build_vm_probe_script, parse_training_progress, parse_vm_probe_output
 
 SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MISSING_PROBE_THRESHOLD = 2
+MISSING_PROBE_GRACE_SEC = 90.0
 
 
 class FornaxStore:
@@ -81,6 +87,8 @@ class FornaxStore:
                     log_path text,
                     proc_pattern text,
                     done_marker text,
+                    launcher_pid int,
+                    missed_probes int not null default 0,
                     auto_stop int not null default 0,
                     stop_pending int not null default 0,
                     status text not null,
@@ -105,6 +113,10 @@ class FornaxStore:
             cols = [c[1] for c in self._con.execute("pragma table_info(jobs)")]
             if "stop_pending" not in cols:
                 self._con.execute("alter table jobs add column stop_pending int not null default 0")
+            if "launcher_pid" not in cols:
+                self._con.execute("alter table jobs add column launcher_pid int")
+            if "missed_probes" not in cols:
+                self._con.execute("alter table jobs add column missed_probes int not null default 0")
             self._con.commit()
 
     def close(self) -> None:
@@ -300,6 +312,7 @@ class FornaxStore:
         done_marker: str = "",
         auto_stop: bool = False,
         job_id: str | None = None,
+        launcher_pid: int | None = None,
     ) -> dict:
         jid = job_id or f"job-{uuid.uuid4().hex[:10]}"
         now = time.time()
@@ -308,9 +321,9 @@ class FornaxStore:
             self._con.execute(
                 """insert into jobs(
                        job_id, name, session_name, command, progress_path, log_path,
-                       proc_pattern, done_marker, auto_stop, stop_pending, status, created_at, updated_at,
-                       alerts_json, log_tail_json
-                   ) values(?,?,?,?,?,?,?,?,?,0,'running',?,?,'[]','[]')""",
+                       proc_pattern, done_marker, launcher_pid, missed_probes, auto_stop, stop_pending,
+                       status, created_at, updated_at, alerts_json, log_tail_json
+                   ) values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]')""",
                 (
                     jid,
                     name,
@@ -318,8 +331,9 @@ class FornaxStore:
                     safe_cmd,
                     progress_path,
                     log_path,
-                    proc_pattern or name,
+                    proc_pattern,
                     done_marker,
+                    launcher_pid,
                     1 if auto_stop else 0,
                     now,
                     now,
@@ -394,15 +408,29 @@ class FornaxStore:
             done_marker=job.get("done_marker") or "",
             job_id=job_id,
         )
+        wrapper_alive = job_probe.get("wrapper_alive")
         proc_alive = job_probe.get("proc_alive")
+        prev_missed = int(job.get("missed_probes") or 0)
+        age_sec = max(0.0, now - float(job.get("created_at") or now))
+        alerts = list(prog["alerts"])
+
         if prog["failed"]:
             status = "failed"
+            missed_probes = 0
         elif prog["done"]:
             status = "completed"
-        elif proc_alive is False:
-            status = "failed"
-        else:
+            missed_probes = 0
+        elif wrapper_alive is True or proc_alive is True or proc_alive is None:
             status = "running"
+            missed_probes = 0
+        else:
+            missed_probes = prev_missed + 1
+            if missed_probes >= MISSING_PROBE_THRESHOLD and age_sec >= MISSING_PROBE_GRACE_SEC:
+                status = "failed"
+                if "process_exited_without_marker" not in alerts:
+                    alerts.append("process_exited_without_marker")
+            else:
+                status = "running"
 
         finished_at = now if status in ("completed", "failed") else None
         stop_pending = 1 if (job["auto_stop"] and status in ("completed", "failed")) else 0
@@ -410,7 +438,7 @@ class FornaxStore:
         with self._lock:
             self._con.execute(
                 """update jobs set
-                       status=?, stop_pending=?, updated_at=?, finished_at=coalesce(finished_at, ?),
+                       status=?, missed_probes=?, stop_pending=?, updated_at=?, finished_at=coalesce(finished_at, ?),
                        step=coalesce(?, step), total_steps=coalesce(?, total_steps),
                        progress_pct=coalesce(?, progress_pct), epoch=coalesce(?, epoch),
                        loss=coalesce(?, loss), eval_loss=coalesce(?, eval_loss),
@@ -419,6 +447,7 @@ class FornaxStore:
                    where job_id=?""",
                 (
                     status,
+                    missed_probes,
                     stop_pending,
                     now,
                     finished_at,
@@ -430,7 +459,7 @@ class FornaxStore:
                     prog["eval_loss"],
                     prog["lr"],
                     prog["eta_sec"],
-                    json.dumps(prog["alerts"]),
+                    json.dumps(alerts),
                     scrub_colab_output(prog["last_line"]),
                     json.dumps(tail, ensure_ascii=False),
                     job_id,
@@ -497,6 +526,7 @@ def launch_detached_job(
             allowed="non-empty shell command string",
             hint="Provide the shell command to run inside the Colab VM.",
         )
+    clean_pattern = validate_proc_pattern(proc_pattern)
     job_id = f"job-{uuid.uuid4().hex[:10]}"
     safe_slug = SAFE_SLUG_RE.sub("_", name).strip("_") or job_id
     log_target = log_path or f"/content/{safe_slug}.log"
@@ -522,23 +552,43 @@ def launch_detached_job(
         "import json, subprocess\n"
         f"script = {script_body!r}\n"
         "proc = subprocess.Popen(['bash', '-lc', script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)\n"
-        f"print(json.dumps({{'pid': proc.pid, 'log_path': {log_target!r}}}))\n"
+        f"print('__FORNAX_LAUNCH__' + json.dumps({{'pid': proc.pid, 'log_path': {log_target!r}}}))\n"
     )
     res = client.exec_python(clean_session, launcher, timeout=45)
     if not res.ok:
         raise RuntimeError(f"failed to launch detached job on {clean_session}: {res.combined[:400]}")
+    launcher_pid = _parse_launcher_pid(res.stdout)
     job = store.create_job(
         name=name.strip(),
         session_name=clean_session,
         command=command,
         progress_path=progress_path,
         log_path=log_target,
-        proc_pattern=proc_pattern or safe_slug,
+        proc_pattern=clean_pattern,
         done_marker=done_tag,
         auto_stop=auto_stop,
         job_id=job_id,
+        launcher_pid=launcher_pid,
     )
     return {"launched": True, "job": job, "output": res.stdout[:300]}
+
+
+def _parse_launcher_pid(stdout: str) -> int | None:
+    for line in reversed((stdout or "").splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        raw = stripped.split("__FORNAX_LAUNCH__", 1)[1].strip() if "__FORNAX_LAUNCH__" in stripped else stripped
+        if not raw.startswith("{"):
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("pid"), int) and not isinstance(payload.get("pid"), bool):
+            if payload["pid"] > 0:
+                return payload["pid"]
+    return None
 
 
 def poll_cluster_once(client: ColabClient, store: FornaxStore) -> dict:

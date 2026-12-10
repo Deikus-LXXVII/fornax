@@ -100,7 +100,11 @@ TOOLS = [
                 "command": {"type": "string", "minLength": 1},
                 "progress_path": {"type": "string", "default": ""},
                 "log_path": {"type": "string", "default": ""},
-                "proc_pattern": {"type": "string", "default": ""},
+                "proc_pattern": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional Python regex (e.g. 'train\\.py|run\\.sh') to match detached processes. Leave empty to track the launched job's PID/PGID automatically.",
+                },
                 "auto_stop": {"type": "boolean", "default": False},
             },
             "required": ["session", "name", "command"],

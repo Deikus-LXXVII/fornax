@@ -361,6 +361,62 @@ def validate_existing_session_arg(name: object) -> str:
     return cleaned
 
 
+def validate_proc_pattern(pattern: object) -> str:
+    if pattern is None or pattern == "":
+        return ""
+    if not isinstance(pattern, str):
+        raise CapabilityValidationError(
+            code="invalid_parameter_type",
+            message=f"proc_pattern must be a string, got {type(pattern).__name__}",
+            invalid_field="proc_pattern",
+            requested=pattern,
+            allowed="string (valid Python regex or empty string)",
+            hint="Pass proc_pattern as a valid regex string (e.g. 'train\\.py|run\\.sh') or omit it to track the job PID/PGID automatically.",
+        )
+    cleaned = pattern.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 256:
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message=f"proc_pattern is too long ({len(cleaned)} chars, max 256)",
+            invalid_field="proc_pattern",
+            requested=cleaned[:80],
+            allowed="regex string <= 256 characters",
+            hint="Shorten proc_pattern or omit it to track the launched job's PID/PGID automatically.",
+        )
+    if re.search(r"\([^)]*[+*?]\)[+*?{]", cleaned):
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message=f"proc_pattern {cleaned!r} contains nested quantifiers that can cause slow regex backtracking",
+            invalid_field="proc_pattern",
+            requested=cleaned,
+            allowed="linear-time regex without nested quantifiers",
+            hint="Simplify proc_pattern (e.g. 'train_s2|arachne_s2') or omit it to rely on automatic PID/PGID tracking.",
+        )
+    try:
+        rx = re.compile(cleaned)
+    except re.error as exc:
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message=f"invalid regex in proc_pattern {cleaned!r}: {exc}",
+            invalid_field="proc_pattern",
+            requested=cleaned,
+            allowed="valid Python regular expression",
+            hint="Fix the regular expression syntax in proc_pattern or omit it to rely on automatic PID/PGID tracking.",
+        ) from exc
+    if rx.search("") is not None:
+        raise CapabilityValidationError(
+            code="invalid_parameter_value",
+            message=f"proc_pattern {cleaned!r} matches the empty string and would falsely report dead jobs as alive",
+            invalid_field="proc_pattern",
+            requested=cleaned,
+            allowed="non-empty-matching regex (no trailing '|', '.*', or optional-only pattern)",
+            hint="Remove trailing '|' or optional-only quantifiers in proc_pattern, or omit it to track PID/PGID automatically.",
+        )
+    return cleaned
+
+
 def validate_runtime_request(
     tiers: list[str],
     *,

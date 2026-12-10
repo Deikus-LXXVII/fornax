@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fornax-cli"
-version = "0.2.0"
+version = "0.2.1"
 description = "Agent-first Google Colab runtime orchestrator, GPU availability waiter, training progress monitor, Prometheus/Grafana exporter, and MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
