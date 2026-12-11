@@ -60,6 +60,7 @@ pub fn spec_entries(tiers: &[String], rates: &Value) -> Vec<Value> {
 pub fn checklist(tiers: &[String]) -> Vec<String> {
     if is_cpu_only(tiers) {
         return vec![
+            "Confirm all job scripts were reviewed with Claude before requesting this CPU VM.".to_string(),
             "Confirm the task is genuinely CPU-appropriate and does not need a GPU.".to_string(),
             "Confirm the work is parallelized across all available CPU cores.".to_string(),
             "Confirm inputs are staged cleanly (local /content, not a slow mount) so the VM time is not wasted.".to_string(),
@@ -67,6 +68,7 @@ pub fn checklist(tiers: &[String]) -> Vec<String> {
         ];
     }
     vec![
+        "Confirm all job scripts were reviewed with Claude before requesting this GPU VM.".to_string(),
         "Confirm ONLY if the job is fully planned, staged, and tuned so it does not leave GPU compute or VRAM on the table.".to_string(),
         "Micro-batch is packed for the target VRAM (not a tiny batch hidden behind large grad accumulation).".to_string(),
         "No unnecessary gradient_checkpointing on 80-96 GB GPUs.".to_string(),
@@ -401,8 +403,12 @@ mod tests {
 
     #[test]
     fn checklist_differs_for_gpu_and_cpu() {
-        assert!(checklist(&tiers(&["A100"])).join(" ").contains("gradient_checkpointing"));
-        assert!(checklist(&tiers(&["CPU"])).join(" ").contains("CPU cores"));
+        let gpu = checklist(&tiers(&["A100"])).join(" ");
+        let cpu = checklist(&tiers(&["CPU"])).join(" ");
+        assert!(gpu.contains("gradient_checkpointing"));
+        assert!(gpu.contains("Claude"));
+        assert!(cpu.contains("CPU cores"));
+        assert!(cpu.contains("Claude"));
     }
 
     #[test]
