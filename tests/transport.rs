@@ -195,7 +195,7 @@ fn http_routes_auth_and_prometheus() {
     assert_eq!(status, 200);
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["status"], "ok");
-    assert_eq!(health["version"], "1.0.0");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert!(health.get("poller").is_none());
     assert_eq!(http(&server, "GET", "/api/overview", &[]).0, 401);
     assert_eq!(http(&server, "GET", "/api/overview", &[("Authorization", "Bearer nope")]).0, 401);

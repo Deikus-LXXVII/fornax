@@ -491,7 +491,7 @@ fn tools_list_is_static_and_spawns_nothing() {
     let backend = DirectBackend::new(cfg.clone());
     let init = handle_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}), &backend).unwrap();
     assert_eq!(init["result"]["serverInfo"]["name"], "fornax");
-    assert_eq!(init["result"]["serverInfo"]["version"], "1.0.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let listed = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), &backend).unwrap();
     assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
     assert!(!cfg.data_dir.exists(), "tools/list must not open the database or spawn colab");

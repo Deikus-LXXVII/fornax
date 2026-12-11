@@ -1,6 +1,6 @@
 [package]
 name = "fornax"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Agent-first Google Colab runtime orchestrator, GPU waiter, training watchdog, Prometheus exporter, and MCP server."
 license = "MIT"

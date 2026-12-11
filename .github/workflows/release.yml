@@ -12,7 +12,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             asset: fornax-macos-aarch64
           - os: ubuntu-latest
             asset: fornax-linux-x86_64
