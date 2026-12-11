@@ -7,18 +7,23 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install package
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Smoke test stdio MCP
         run: |
-          python -m pip install --upgrade pip
-          pip install -e .
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | FORNAX_DATA_DIR="$RUNNER_TEMP/fornax" ./target/release/fornax mcp | grep -q fornax_wait_gpu

@@ -7,8 +7,7 @@ Type=simple
 EnvironmentFile=-/etc/fornax/env
 Environment=FORNAX_HOST=127.0.0.1
 Environment=FORNAX_PORT=8765
-Environment=FORNAX_POLL_SEC=60
-ExecStart=/opt/fornax/.venv/bin/fornax-daemon
+ExecStart=/usr/local/bin/fornax-daemon
 Restart=on-failure
 RestartSec=10
 Nice=10

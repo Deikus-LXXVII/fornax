@@ -2,25 +2,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="${FORNAX_VENV:-$HOME/.local/share/fornax-venv}"
-BIN_DIR="$HOME/.local/bin"
+BIN_DIR="${FORNAX_BIN_DIR:-$HOME/.local/bin}"
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo is required to build fornax; install Rust from https://rustup.rs" >&2
+  exit 1
+fi
 
 mkdir -p "$BIN_DIR"
 
-if command -v uv >/dev/null 2>&1; then
-  uv venv --allow-existing "$VENV_DIR"
-  uv pip install --python "$VENV_DIR/bin/python" -e "$SCRIPT_DIR"
-else
-  PYTHON_BIN="${PYTHON:-python3}"
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
-  "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-  "$VENV_DIR/bin/pip" install -e "$SCRIPT_DIR"
-fi
+(cd "$SCRIPT_DIR" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" cargo build --release --locked)
 
-for cmd in fornax fornax-mcp fornax-daemon; do
-  if [ -x "$VENV_DIR/bin/$cmd" ]; then
-    ln -sf "$VENV_DIR/bin/$cmd" "$BIN_DIR/$cmd"
-  fi
+install -m 755 "$SCRIPT_DIR/target/release/fornax" "$BIN_DIR/fornax"
+for alias in fornax-mcp fornax-daemon; do
+  ln -sf "$BIN_DIR/fornax" "$BIN_DIR/$alias"
 done
 
 "$BIN_DIR/fornax" doctor || true

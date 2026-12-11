@@ -1,0 +1,884 @@
+use crate::capabilities::{validate_existing_session_arg, validate_proc_pattern};
+use crate::errors::CapabilityValidationError;
+use crate::colab::{Colab, StopOutcome};
+use crate::config::Config;
+use crate::diagnosis::diagnose;
+use crate::efficiency::{
+    detect_inefficiency, is_gpu_tier, sample_from_probe, ALERT_LOW_GPU, ALERT_LOW_VRAM, NOTIFIED_LOW_GPU,
+    NOTIFIED_LOW_VRAM, WARMUP_SEC,
+};
+use crate::errors::{ToolError, ToolResult};
+use crate::experiments::append_experiment;
+use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
+use crate::scrub::scrub_colab_output;
+use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
+use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
+use crate::util::{iso_utc, now_ts, random_hex, stable_hash, truncate_chars};
+use crate::waiter::{
+    attempt_tier, existing_session_result, queue_failure_message, AttemptContext,
+};
+use crate::watchdog::{
+    detect_divergence, is_low_load, push_loss_point, VmKind, IDLE_STARTUP_GRACE_SEC, IDLE_WINDOW_SEC,
+};
+use crate::webhook::Notifier;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const USAGE_INTERVAL_SEC: f64 = 120.0;
+pub const IDLE_PROBE_SEC: f64 = 55.0;
+pub const BASE_GRACE_SEC: f64 = 120.0;
+pub const EXTENDED_GRACE_SEC: f64 = 420.0;
+pub const QUEUE_SAFETY_SEC: f64 = 420.0;
+pub const EXTEND_MIN_SEC: i64 = 60;
+pub const EXTEND_MAX_SEC: i64 = 1800;
+pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
+pub const WARNING_LEAD_SEC: f64 = 300.0;
+
+pub const POLL_RUNNING_SEC: u64 = 5;
+pub const POLL_PENDING_SEC: u64 = 15;
+pub const POLL_ACTIVE_VM_SEC: u64 = 60;
+pub const POLL_IDLE_SEC: u64 = 300;
+
+pub fn poll_interval_for(activity: &Activity) -> u64 {
+    if activity.running_jobs > 0 {
+        POLL_RUNNING_SEC
+    } else if activity.pending_stops > 0 || activity.queued_waits > 0 {
+        POLL_PENDING_SEC
+    } else if activity.active_vms > 0 {
+        POLL_ACTIVE_VM_SEC
+    } else {
+        POLL_IDLE_SEC
+    }
+}
+
+#[derive(Default)]
+pub struct Waker {
+    pending: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = true;
+        self.signal.notify_all();
+    }
+
+    pub fn wait(&self, timeout: Duration) {
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*pending {
+            let (guard, _) = self
+                .signal
+                .wait_timeout(pending, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending = guard;
+        }
+        *pending = false;
+    }
+}
+
+#[derive(Default)]
+struct PollState {
+    last_usage_ts: f64,
+    last_probe: HashMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchArgs {
+    pub session: String,
+    pub name: String,
+    pub command: String,
+    pub progress_path: String,
+    pub log_path: String,
+    pub proc_pattern: String,
+    pub auto_stop: bool,
+    pub disable_idle_watchdog: bool,
+    pub preflight: Option<Value>,
+}
+
+pub struct Engine {
+    pub cfg: Config,
+    pub colab: Arc<dyn Colab>,
+    pub store: Arc<Store>,
+    pub notifier: Arc<dyn Notifier>,
+    pub waker: Arc<Waker>,
+    pub queue_waker: Arc<Waker>,
+    poll_state: Mutex<PollState>,
+    last_poll: Mutex<Value>,
+    queue_processor_active: AtomicBool,
+}
+
+fn compact_payload(entries: Vec<(&str, Value)>) -> Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        let empty = match &value {
+            Value::Null => true,
+            Value::Array(items) => items.is_empty(),
+            Value::String(text) => text.is_empty(),
+            _ => false,
+        };
+        if !empty {
+            map.insert(key.to_string(), value);
+        }
+    }
+    Value::Object(map)
+}
+
+fn session_not_found(requested: &str, active: Vec<String>) -> CapabilityValidationError {
+    let hint = if active.is_empty() {
+        "No active Colab sessions exist. Allocate one first with fornax_wait_gpu.".to_string()
+    } else {
+        format!("Active sessions: {}. Allocate one first with fornax_wait_gpu.", active.join(", "))
+    };
+    CapabilityValidationError::new(
+        "session_not_found",
+        format!("active Colab session '{requested}' does not exist"),
+        "session",
+        json!(requested),
+        json!(active),
+        hint,
+    )
+}
+
+fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Result<(), CapabilityValidationError> {
+    if value.trim().is_empty() {
+        return Err(CapabilityValidationError::new(
+            "invalid_parameter_value",
+            format!("{field} must be a non-empty string"),
+            field,
+            json!(value),
+            json!(allowed),
+            hint,
+        ));
+    }
+    Ok(())
+}
+
+impl Engine {
+    pub fn new(cfg: Config, colab: Arc<dyn Colab>, store: Arc<Store>, notifier: Arc<dyn Notifier>) -> Engine {
+        Engine {
+            cfg,
+            colab,
+            store,
+            notifier,
+            waker: Arc::new(Waker::default()),
+            queue_waker: Arc::new(Waker::default()),
+            poll_state: Mutex::new(PollState::default()),
+            last_poll: Mutex::new(json!({"ts": null, "result": null, "error": null})),
+            queue_processor_active: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_queue_processor_active(&self, active: bool) {
+        self.queue_processor_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn queue_processor_active(&self) -> bool {
+        self.queue_processor_active.load(Ordering::SeqCst)
+    }
+
+    pub fn last_poll_status(&self) -> Value {
+        self.last_poll
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn record_poll_status(&self, now: f64, outcome: &ToolResult<Value>) {
+        let status = match outcome {
+            Ok(result) => json!({"ts": now, "result": result, "error": null}),
+            Err(error) => json!({"ts": now, "result": null, "error": error.to_string()}),
+        };
+        *self.last_poll.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+    }
+
+    pub fn desired_poll_interval(&self) -> ToolResult<u64> {
+        Ok(poll_interval_for(&self.store.activity()?))
+    }
+
+    pub fn poll_now(&self) -> ToolResult<Value> {
+        self.poll_at(now_ts())
+    }
+
+    pub fn poll_at(&self, now: f64) -> ToolResult<Value> {
+        let mut state = self.poll_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = self.poll_locked(&mut state, now);
+        self.record_poll_status(now, &outcome);
+        outcome
+    }
+
+    pub fn poll_if_idle(&self, now: f64) -> Option<ToolResult<Value>> {
+        let mut state = match self.poll_state.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let outcome = self.poll_locked(&mut state, now);
+        self.record_poll_status(now, &outcome);
+        Some(outcome)
+    }
+
+    fn poll_locked(&self, state: &mut MutexGuard<'_, PollState>, now: f64) -> ToolResult<Value> {
+        let mut usage_ok: Option<bool> = None;
+        let mut balance: Option<f64> = None;
+        if now - state.last_usage_ts >= USAGE_INTERVAL_SEC {
+            let usage = self.colab.usage();
+            usage_ok = Some(usage.ok);
+            balance = usage.balance_cu;
+            if usage.ok {
+                self.store.record_usage(&usage, now)?;
+            }
+            state.last_usage_ts = now;
+        }
+
+        let listed = self.colab.list_sessions();
+        let sessions_ok = listed.ok;
+        let live_active: Vec<_> = listed.sessions.iter().filter(|session| session.is_active()).collect();
+        let live_active_names: Vec<String> = live_active.iter().map(|session| session.name.clone()).collect();
+
+        let running_jobs = self.store.list_jobs("running")?;
+        let mut jobs_by_session: HashMap<String, Vec<&Job>> = HashMap::new();
+        for job in &running_jobs {
+            jobs_by_session.entry(job.session_name.clone()).or_default().push(job);
+        }
+
+        let mut probes: HashMap<String, VmProbe> = HashMap::new();
+        let mut auto_stopped: Vec<String> = Vec::new();
+        let mut webhooks_sent = 0usize;
+
+        if sessions_ok {
+            for session in &live_active {
+                let session_jobs = jobs_by_session.get(&session.name).cloned().unwrap_or_default();
+                let due = !session_jobs.is_empty()
+                    || state
+                        .last_probe
+                        .get(&session.name)
+                        .is_none_or(|last| now - last >= IDLE_PROBE_SEC);
+                if !due {
+                    continue;
+                }
+                let specs: Vec<JobProbeSpec> = session_jobs
+                    .iter()
+                    .map(|job| JobProbeSpec {
+                        job_id: job.job_id.clone(),
+                        launcher_pid: job.launcher_pid,
+                        progress_path: job.progress_path.clone(),
+                        log_path: job.log_path.clone(),
+                        proc_pattern: job.proc_pattern.clone(),
+                    })
+                    .collect();
+                let script = build_vm_probe_script(&specs);
+                let Ok(result) = self.colab.exec_python(&session.name, &script, 40) else {
+                    continue;
+                };
+                if result.ok() {
+                    if let Some(parsed) = parse_vm_probe_output(&result.stdout) {
+                        state.last_probe.insert(session.name.clone(), now);
+                        probes.insert(session.name.clone(), parsed);
+                    }
+                }
+            }
+            self.store.upsert_sessions(&listed.sessions, &probes, now)?;
+
+            for job in &running_jobs {
+                let session_alive = live_active_names.contains(&job.session_name);
+                let vm_probe = probes.get(&job.session_name);
+                let job_probe = vm_probe.and_then(|vm| vm.jobs.get(&job.job_id));
+                if let Some(update) = self.store.update_job_from_probe(&job.job_id, job_probe, session_alive, now)? {
+                    webhooks_sent += self.after_update(update.job, update.transition, vm_probe, now)?;
+                }
+            }
+
+            self.store.ensure_pending_deadlines(now)?;
+            webhooks_sent += self.send_stop_warnings(now)?;
+
+            let mut due_sessions: Vec<String> = Vec::new();
+            for session_name in self.store.stop_candidate_sessions()? {
+                if !live_active_names.contains(&session_name) {
+                    self.store.clear_stop_state(&session_name)?;
+                    continue;
+                }
+                if self.store.is_session_due_for_stop(&session_name, now)? {
+                    due_sessions.push(session_name);
+                }
+            }
+            for session_name in due_sessions {
+                if !self.store.is_session_due_for_stop(&session_name, now)? {
+                    continue;
+                }
+                let stopped = self.colab.stop_session(&session_name)?;
+                if stopped.ok {
+                    self.store.clear_stop_state(&session_name)?;
+                    self.store.mark_session_stopped(&session_name, now)?;
+                    state.last_probe.remove(&session_name);
+                    auto_stopped.push(session_name);
+                }
+            }
+        }
+
+        Ok(json!({
+            "usage_ok": usage_ok,
+            "sessions_ok": sessions_ok,
+            "balance_cu": balance,
+            "active_sessions": live_active.len(),
+            "probed_sessions": probes.len(),
+            "active_jobs": running_jobs.len(),
+            "auto_stopped": auto_stopped,
+            "webhooks_sent": webhooks_sent,
+        }))
+    }
+
+    fn after_update(
+        &self,
+        job: Job,
+        transition: Option<Transition>,
+        vm_probe: Option<&VmProbe>,
+        now: f64,
+    ) -> ToolResult<usize> {
+        match transition {
+            Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
+            Some(Transition::Failed) => self.handle_finished(job, "job_failed", now),
+            Some(Transition::SessionLost) => {
+                self.archive_job(&job, "job_session_lost", now);
+                Ok(0)
+            }
+            None if job.status == "running" => self.run_watchdogs(job, vm_probe, now),
+            None => Ok(0),
+        }
+    }
+
+    fn session_accelerator(&self, session: &str) -> String {
+        self.store
+            .get_session(session)
+            .ok()
+            .flatten()
+            .map(|row| row.accelerator)
+            .unwrap_or_default()
+    }
+
+    fn job_payload(&self, job: &Job, event: &str, auto_stop_in: Option<f64>, extra: Vec<(&str, Value)>) -> Value {
+        let mut entries = vec![
+            ("event", json!(event)),
+            ("job_id", json!(job.job_id)),
+            ("session", json!(job.session_name)),
+            ("status", json!(job.status)),
+            ("accelerator", json!(self.session_accelerator(&job.session_name))),
+            ("auto_stop_in_sec", json!(auto_stop_in)),
+            ("alerts", json!(job.alerts)),
+            ("diagnosis", job.diagnosis.clone().unwrap_or(Value::Null)),
+            ("last_line", json!(truncate_chars(&scrub_colab_output(&job.last_line), 240))),
+        ];
+        entries.extend(extra);
+        compact_payload(entries)
+    }
+
+    fn notify_job(&self, job: &Job, event: &str, auto_stop_in: Option<f64>, extra: Vec<(&str, Value)>) -> bool {
+        self.notifier.notify(&self.job_payload(job, event, auto_stop_in, extra))
+    }
+
+    fn handle_finished(&self, mut job: Job, event: &str, now: f64) -> ToolResult<usize> {
+        if event == "job_failed" {
+            let diagnosis = diagnose(&job.log_tail, &job.alerts);
+            if let Some(found) = &diagnosis {
+                self.store.set_job_diagnosis(&job.job_id, found)?;
+            }
+            job.diagnosis = diagnosis;
+        }
+        let auto_stop_in = job.auto_stop.then_some(EXTENDED_GRACE_SEC);
+        let delivered = self.notify_job(&job, event, auto_stop_in, Vec::new());
+        if delivered {
+            self.store.mark_job_webhook(&job.job_id, event, now)?;
+            if job.auto_stop {
+                self.store
+                    .set_job_stop(&job.job_id, true, Some(now + EXTENDED_GRACE_SEC), false, None)?;
+            }
+        }
+        if let Some(refreshed) = self.store.get_job(&job.job_id)? {
+            job = refreshed;
+        }
+        self.archive_job(&job, event, now);
+        Ok(usize::from(delivered))
+    }
+
+    fn archive_job(&self, job: &Job, event: &str, now: f64) {
+        let end = job.finished_at.unwrap_or(now);
+        let record = json!({
+            "ts": iso_utc(now),
+            "event": event,
+            "job_id": job.job_id,
+            "name": job.name,
+            "session": job.session_name,
+            "accelerator": self.session_accelerator(&job.session_name),
+            "status": job.status,
+            "command": truncate_chars(&scrub_colab_output(&job.command), 300),
+            "duration_sec": (end - job.created_at).max(0.0).round(),
+            "step": job.step,
+            "total_steps": job.total_steps,
+            "progress_pct": job.progress_pct,
+            "loss": job.loss,
+            "eval_loss": job.eval_loss,
+            "alerts": job.alerts,
+            "diagnosis": job.diagnosis,
+            "efficiency_hint": job.efficiency.hint,
+            "last_line": truncate_chars(&scrub_colab_output(&job.last_line), 240),
+        });
+        let _ = append_experiment(&self.cfg.experiments_dir(), &record, now);
+    }
+
+    fn send_stop_warnings(&self, now: f64) -> ToolResult<usize> {
+        let mut sent = 0;
+        for job in self.store.jobs_needing_warning(now)? {
+            let remaining = job.stop_after_ts.map(|deadline| (deadline - now).max(0.0).round());
+            if self.notify_job(&job, "auto_stop_warning", remaining, Vec::new()) {
+                sent += 1;
+            }
+            self.store.mark_warned(&job.job_id, now)?;
+        }
+        Ok(sent)
+    }
+
+    fn vm_kind(&self, accelerator: &str, vm: &VmProbe) -> VmKind {
+        if is_gpu_tier(accelerator) {
+            if vm.gpus.is_empty() {
+                VmKind::Unmonitored
+            } else {
+                VmKind::Gpu
+            }
+        } else if accelerator == "CPU" {
+            VmKind::Cpu
+        } else {
+            VmKind::Unmonitored
+        }
+    }
+
+    fn run_watchdogs(&self, mut job: Job, vm_probe: Option<&VmProbe>, now: f64) -> ToolResult<usize> {
+        let age = (now - job.created_at).max(0.0);
+        let accelerator = self.session_accelerator(&job.session_name);
+        let mut changed = false;
+        let mut sent = 0usize;
+
+        if let Some(vm) = vm_probe {
+            sent += self.watch_idle(&mut job, vm, &accelerator, age, now, &mut changed)?;
+            sent += self.watch_efficiency(&mut job, vm, &accelerator, age, now, &mut changed);
+        }
+        sent += self.watch_divergence(&mut job, now, &mut changed);
+
+        if changed {
+            self.store.save_job_watch(&job)?;
+        }
+        Ok(sent)
+    }
+
+    fn watch_idle(
+        &self,
+        job: &mut Job,
+        vm: &VmProbe,
+        accelerator: &str,
+        age: f64,
+        now: f64,
+        changed: &mut bool,
+    ) -> ToolResult<usize> {
+        if job.disable_idle_watchdog || age < IDLE_STARTUP_GRACE_SEC {
+            return Ok(0);
+        }
+        let kind = self.vm_kind(accelerator, vm);
+        let gpu_util = vm.gpus.first().and_then(|gpu| gpu.util_pct);
+        let low_load = is_low_load(kind, gpu_util, vm.cpu_pct);
+        let progress_hash = stable_hash(&format!("{:?}|{}", job.step, job.last_line));
+        let progress_changed = job.last_progress_hash.as_deref() != Some(progress_hash.as_str());
+        if progress_changed {
+            job.last_progress_hash = Some(progress_hash);
+            *changed = true;
+        }
+
+        if !low_load || progress_changed {
+            if job.idle_since_ts.is_some() {
+                job.idle_since_ts = None;
+                *changed = true;
+            }
+            if job.stop_pending {
+                self.store.set_job_stop(&job.job_id, false, None, false, None)?;
+                job.stop_pending = false;
+                job.stop_after_ts = None;
+            }
+            if job.alerts.iter().any(|alert| alert == "idle_job_detected") {
+                job.alerts.retain(|alert| alert != "idle_job_detected");
+                *changed = true;
+            }
+            return Ok(0);
+        }
+
+        let Some(idle_since) = job.idle_since_ts else {
+            job.idle_since_ts = Some(now);
+            *changed = true;
+            return Ok(0);
+        };
+        if now - idle_since < IDLE_WINDOW_SEC || job.alerts.iter().any(|alert| alert == "idle_job_detected") {
+            return Ok(0);
+        }
+        job.alerts.push("idle_job_detected".to_string());
+        *changed = true;
+        if job.auto_stop {
+            self.store
+                .set_job_stop(&job.job_id, true, Some(now + BASE_GRACE_SEC), false, None)?;
+            job.stop_pending = true;
+        }
+        let auto_stop_in = job.auto_stop.then_some(EXTENDED_GRACE_SEC);
+        let delivered = self.notify_job(job, "idle_job_detected", auto_stop_in, Vec::new());
+        if delivered {
+            self.store.mark_job_webhook(&job.job_id, "idle_job_detected", now)?;
+            if job.auto_stop {
+                self.store
+                    .set_job_stop(&job.job_id, true, Some(now + EXTENDED_GRACE_SEC), false, None)?;
+            }
+        }
+        Ok(usize::from(delivered))
+    }
+
+    fn watch_efficiency(
+        &self,
+        job: &mut Job,
+        vm: &VmProbe,
+        accelerator: &str,
+        age: f64,
+        now: f64,
+        changed: &mut bool,
+    ) -> usize {
+        if !is_gpu_tier(accelerator) || age < WARMUP_SEC {
+            return 0;
+        }
+        let Some(gpu) = vm.gpus.first() else {
+            return 0;
+        };
+        let Some(sample) = sample_from_probe(now, gpu.util_pct, gpu.vram_used_mb, gpu.vram_total_mb, vm.cpu_pct, gpu.power_w)
+        else {
+            return 0;
+        };
+        job.efficiency.record(sample);
+        *changed = true;
+        let Some(detection) = detect_inefficiency(&job.efficiency, age) else {
+            return 0;
+        };
+        job.efficiency.hint = Some(detection.hint.clone());
+        let mut sent = 0;
+        for (alert, bit) in [(ALERT_LOW_GPU, NOTIFIED_LOW_GPU), (ALERT_LOW_VRAM, NOTIFIED_LOW_VRAM)] {
+            if !detection.alerts.contains(&alert) {
+                continue;
+            }
+            if !job.alerts.iter().any(|present| present == alert) {
+                job.alerts.push(alert.to_string());
+            }
+            if job.efficiency_notified & bit == 0 {
+                job.efficiency_notified |= bit;
+                let delivered = self.notify_job(
+                    job,
+                    alert,
+                    None,
+                    vec![("efficiency_hint", detection.hint.clone())],
+                );
+                sent += usize::from(delivered);
+            }
+        }
+        sent
+    }
+
+    fn watch_divergence(&self, job: &mut Job, now: f64, changed: &mut bool) -> usize {
+        let value = job.loss.or(job.eval_loss);
+        if let Some(value) = value {
+            if push_loss_point(&mut job.loss_history, job.step, value) {
+                *changed = true;
+            }
+        }
+        if job.diverged_notified {
+            return 0;
+        }
+        let non_finite = job.alerts.iter().any(|alert| alert == "nan_loss");
+        let Some(reason) = detect_divergence(&job.loss_history, non_finite) else {
+            return 0;
+        };
+        job.diverged_notified = true;
+        if !job.alerts.iter().any(|alert| alert == "training_diverged") {
+            job.alerts.push("training_diverged".to_string());
+        }
+        *changed = true;
+        let delivered = self.notify_job(job, "training_diverged", None, vec![("reason", json!(reason.as_str()))]);
+        if delivered {
+            let _ = self.store.mark_job_webhook(&job.job_id, "training_diverged", now);
+        }
+        usize::from(delivered)
+    }
+
+    pub fn verify_active_session(&self, session: &str) -> ToolResult<String> {
+        let clean_session = validate_existing_session_arg(session)?;
+        let listed = self.colab.list_sessions();
+        if listed.ok && listed.find_active(&clean_session).is_none() {
+            return Err(session_not_found(&clean_session, listed.active_names()).into());
+        }
+        Ok(clean_session)
+    }
+
+    pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
+        let clean_session = self.verify_active_session(&args.session)?;
+        non_empty_argument("name", &args.name, "non-empty string", "Provide a short descriptive job name such as 'train-lora'.")?;
+        non_empty_argument(
+            "command",
+            &args.command,
+            "non-empty shell command string",
+            "Provide the shell command to run inside the Colab VM.",
+        )?;
+        let clean_pattern = validate_proc_pattern(&args.proc_pattern)?;
+        let job_id = format!("job-{}", random_hex(5));
+        let slug: String = args
+            .name
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' { ch } else { '_' })
+            .collect();
+        let slug = slug.trim_matches('_').to_string();
+        let slug = if slug.is_empty() { job_id.clone() } else { slug };
+        let log_target = if args.log_path.is_empty() { format!("/content/{slug}.log") } else { args.log_path.clone() };
+        let done_tag = format!("__FORNAX_DONE__:{job_id}");
+        let plan = LaunchPlan {
+            job_id: &job_id,
+            command: &args.command,
+            log_path: &log_target,
+            done_tag: &done_tag,
+            deadman_sec: deadman_seconds_from_env(),
+        };
+        let launcher = build_launcher_script(&plan);
+
+        let snapshot = self.store.snapshot_and_clear_stop_state(&clean_session)?;
+        let executed = self.colab.exec_python(&clean_session, &launcher, 45);
+        let result = match executed {
+            Ok(result) if result.ok() => result,
+            Ok(result) => {
+                self.store.restore_stop_state(&snapshot)?;
+                return Err(ToolError::Runtime(format!(
+                    "failed to launch detached job on {clean_session}: {}",
+                    truncate_chars(&result.combined(), 400)
+                )));
+            }
+            Err(error) => {
+                self.store.restore_stop_state(&snapshot)?;
+                return Err(error.into());
+            }
+        };
+        let launcher_pid = parse_launcher_pid(&result.stdout);
+        let created = self.store.create_job(
+            NewJob {
+                job_id: Some(job_id),
+                name: args.name.trim().to_string(),
+                session_name: clean_session,
+                command: args.command,
+                progress_path: args.progress_path,
+                log_path: log_target,
+                proc_pattern: clean_pattern,
+                done_marker: done_tag,
+                auto_stop: args.auto_stop,
+                launcher_pid,
+                disable_idle_watchdog: args.disable_idle_watchdog,
+                preflight: args.preflight,
+            },
+            now_ts(),
+        );
+        let job = match created {
+            Ok(job) => job,
+            Err(error) => {
+                self.store.restore_stop_state(&snapshot)?;
+                return Err(error.into());
+            }
+        };
+        self.waker.wake();
+        Ok(json!({
+            "launched": true,
+            "job": job.to_json(now_ts()),
+            "output": truncate_chars(&result.stdout, 300),
+        }))
+    }
+
+    pub fn extend_auto_stop(&self, job_id: &str, seconds: i64, now: f64) -> ToolResult<Job> {
+        let Some(job) = self.store.get_job(job_id)? else {
+            return Err(CapabilityValidationError::new(
+                "job_not_found",
+                format!("job '{job_id}' does not exist"),
+                "job_id",
+                json!(job_id),
+                json!("an existing job_id"),
+                "Call fornax_job_status without job_id to list tracked jobs.",
+            )
+            .into());
+        };
+        if !job.stop_pending {
+            return Err(CapabilityValidationError::new(
+                "no_pending_auto_stop",
+                format!("job '{job_id}' has no pending auto-stop to extend"),
+                "extend_auto_stop_sec",
+                json!(seconds),
+                json!("a job with stop_pending=true"),
+                "extend_auto_stop_sec only moves an existing finite deadline; it never creates an indefinite hold.",
+            )
+            .into());
+        }
+        let clamped = seconds.clamp(EXTEND_MIN_SEC, EXTEND_MAX_SEC);
+        let warn = clamped > EXTEND_WARN_THRESHOLD_SEC;
+        let warned_at = if warn { None } else { job.auto_stop_warned_at };
+        self.store
+            .set_job_stop(job_id, true, Some(now + clamped as f64), warn, warned_at)?;
+        Ok(self.store.get_job(job_id)?.unwrap_or(job))
+    }
+
+    pub fn stop_session(&self, name: &str, now: f64) -> ToolResult<StopOutcome> {
+        let clean = validate_existing_session_arg(name)?;
+        let outcome = self.colab.stop_session(&clean)?;
+        if outcome.ok {
+            self.store.clear_stop_state(&clean)?;
+            self.store.mark_session_stopped(&clean, now)?;
+        }
+        Ok(outcome)
+    }
+
+    pub fn enqueue_wait(
+        &self,
+        session: &str,
+        tiers: &[String],
+        high_mem: bool,
+        max_wait_sec: i64,
+        poll_interval_sec: i64,
+        now: f64,
+    ) -> ToolResult<Value> {
+        if let Some(existing) = self.store.find_queued_wait_for_session(session)? {
+            return Ok(json!({
+                "queued": true,
+                "already_queued": true,
+                "wait_id": existing.wait_id,
+                "session": existing.session_name,
+                "tiers": existing.tiers,
+            }));
+        }
+        let wait = self
+            .store
+            .enqueue_wait(session, tiers, high_mem, max_wait_sec, poll_interval_sec, now)?;
+        self.waker.wake();
+        self.queue_waker.wake();
+        let mut response = json!({
+            "queued": true,
+            "wait_id": wait.wait_id,
+            "session": wait.session_name,
+            "tiers": wait.tiers,
+        });
+        if !self.queue_processor_active() {
+            response["warning"] = json!(
+                "fornax-daemon is not running, so nothing will process this wait until it starts; run fornax-daemon."
+            );
+        }
+        Ok(response)
+    }
+
+    fn wait_payload(&self, wait: &WaitRow, event: &str, status: &str, accelerator: Option<&str>, message: Option<&str>) -> Value {
+        compact_payload(vec![
+            ("event", json!(event)),
+            ("wait_id", json!(wait.wait_id)),
+            ("session", json!(wait.session_name)),
+            ("status", json!(status)),
+            ("accelerator", json!(accelerator)),
+            (
+                "auto_stop_in_sec",
+                json!((event == "gpu_allocated").then_some(QUEUE_SAFETY_SEC)),
+            ),
+            ("last_line", json!(message.map(|text| truncate_chars(&scrub_colab_output(text), 240)))),
+        ])
+    }
+
+    fn settle_wait(&self, wait: &WaitRow, result: &Value, now: f64) -> ToolResult<()> {
+        if result.get("allocated").and_then(Value::as_bool) == Some(true) {
+            let tier = result.get("accelerator").and_then(Value::as_str).unwrap_or("").to_string();
+            if self.store.finish_wait(&wait.wait_id, "allocated", Some(&tier), None)? {
+                self.store.set_session_auto_stop(
+                    &wait.session_name,
+                    now + QUEUE_SAFETY_SEC,
+                    "gpu_allocated_unclaimed",
+                    &tier,
+                    now,
+                )?;
+                self.notifier
+                    .notify(&self.wait_payload(wait, "gpu_allocated", "allocated", Some(&tier), None));
+            }
+            return Ok(());
+        }
+        if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            if self.store.finish_wait(&wait.wait_id, "timed_out", None, Some("max_wait_sec elapsed"))? {
+                self.notifier.notify(&self.wait_payload(
+                    wait,
+                    "gpu_wait_timed_out",
+                    "timed_out",
+                    None,
+                    Some("max_wait_sec elapsed"),
+                ));
+            }
+            return Ok(());
+        }
+        let message = queue_failure_message(result);
+        if self.store.finish_wait(&wait.wait_id, "failed", None, Some(&message))? {
+            self.notifier
+                .notify(&self.wait_payload(wait, "gpu_wait_failed", "failed", None, Some(&message)));
+        }
+        Ok(())
+    }
+
+    fn attempt_wait(&self, wait: &WaitRow, now: f64) -> ToolResult<Option<Value>> {
+        if let Some(reused) = existing_session_result(self.colab.as_ref(), &wait.session_name) {
+            return Ok(Some(reused));
+        }
+        let started = Instant::now();
+        let base_elapsed = (now - wait.created_at).max(0.0);
+        let mut attempts: Vec<Value> = Vec::new();
+        let attempt_number = u32::try_from(wait.attempts).unwrap_or(0) + 1;
+        for (index, tier) in wait.tiers.iter().enumerate() {
+            let elapsed = base_elapsed + started.elapsed().as_secs_f64();
+            if (index > 0 || wait.attempts > 0) && elapsed >= wait.max_wait_sec as f64 {
+                return Ok(Some(json!({"allocated": false, "timed_out": true})));
+            }
+            let context = AttemptContext {
+                colab: self.colab.as_ref(),
+                store: self.store.as_ref(),
+                session: &wait.session_name,
+                high_mem: wait.high_mem,
+                base_elapsed_sec: base_elapsed,
+                started,
+            };
+            if let Some(result) = attempt_tier(&context, tier, attempt_number, &mut attempts)? {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn process_queue_at(&self, now: f64) -> ToolResult<usize> {
+        let waits = self.store.due_waits(now)?;
+        let mut processed = 0;
+        for wait in waits {
+            processed += 1;
+            if wait.attempts > 0 && now >= wait.deadline_at {
+                self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), now)?;
+                continue;
+            }
+            self.store.record_wait_attempt(&wait.wait_id, now)?;
+            match self.attempt_wait(&wait, now) {
+                Ok(Some(result)) => self.settle_wait(&wait, &result, now)?,
+                Ok(None) => {}
+                Err(error) => self.settle_wait(
+                    &wait,
+                    &json!({"allocated": false, "error": error.to_string()}),
+                    now,
+                )?,
+            }
+        }
+        Ok(processed)
+    }
+
+    pub fn process_queue_now(&self) -> ToolResult<usize> {
+        self.process_queue_at(now_ts())
+    }
+}

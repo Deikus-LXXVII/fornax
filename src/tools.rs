@@ -1,0 +1,367 @@
+use crate::capabilities::validate_tool_arguments;
+use crate::errors::CapabilityValidationError;
+use crate::engine::{Engine, LaunchArgs};
+use crate::errors::{ToolError, ToolResult};
+use crate::overview::{compact_overview, full_overview};
+use crate::preflight::{
+    checklist, request_hash, spec_entries, underuse_warnings, validate_preflight,
+};
+use crate::store::{ConfirmationFailure, CONFIRMATION_TTL_SEC};
+use crate::util::now_ts;
+use crate::waiter::{ensure_runtime_request_valid, wait_for_runtime, WaitRequest};
+use serde_json::{json, Map, Value};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+pub const MAX_WAIT_SEC: i64 = 43_200;
+
+pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tools);
+
+fn empty_schema() -> Value {
+    json!({"type": "object", "properties": {}, "additionalProperties": false})
+}
+
+fn build_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "fornax_capabilities",
+            "description": "Supported Colab accelerators, VRAM, CLI flags, and which tiers accept high_mem. Call before requesting unfamiliar hardware.",
+            "inputSchema": empty_schema(),
+        }),
+        json!({
+            "name": "fornax_overview",
+            "description": "Compact snapshot: compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits. verbose=true returns the full dump.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "refresh": {"type": "boolean", "default": false, "description": "Poll Colab before returning"},
+                    "verbose": {"type": "boolean", "default": false, "description": "Full overview instead of the compact one"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_usage",
+            "description": "Live Colab compute-unit balance, active assignments, and hourly rates.",
+            "inputSchema": empty_schema(),
+        }),
+        json!({
+            "name": "fornax_sessions",
+            "description": "Active Colab sessions with GPU utilization, VRAM, temperature, CPU/RAM, and any pending auto-stop deadline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"refresh": {"type": "boolean", "default": true}},
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_wait_gpu",
+            "description": "Allocate a Colab runtime with ordered tier fallback. Two steps: the first call validates and returns a confirm_token plus a checklist; the second call repeats the same parameters with confirm_token and a structured preflight object. high_mem is valid only for CPU, T4, A100. async_wait=true queues the wait in the daemon (up to 12h) and returns immediately; a gpu_allocated webhook follows and the VM auto-stops 7 minutes later unless a job is launched.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "minLength": 1, "description": "Unique alphanumeric session name"},
+                    "tiers": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Ordered preference from H100, G4, A100, L4, T4, v6e1, v5e1, CPU, e.g. ['G4','A100','L4']",
+                    },
+                    "high_mem": {"type": "boolean", "default": false},
+                    "async_wait": {"type": "boolean", "default": false},
+                    "max_wait_sec": {"type": "integer", "default": 900, "minimum": 10, "maximum": 43200},
+                    "poll_interval_sec": {"type": "integer", "default": 45, "minimum": 10, "maximum": 300},
+                    "confirm_token": {"type": "string", "default": "", "description": "Single-use token from the first call"},
+                    "preflight": {
+                        "type": "object",
+                        "description": "Required with confirm_token. GPU/TPU: micro_batch_size>=1, grad_accum_steps>=1, expected_vram_gb>0, gradient_checkpointing, precision (bf16|fp16|fp32|fp8|int4|int8), why_not_smaller_tier. CPU: expected_cpu_workers>=1, workload_summary. Add acknowledge_underuse=true to proceed after an underuse warning on an 80-96 GB GPU.",
+                    },
+                },
+                "required": ["session", "tiers"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_launch_job",
+            "description": "Launch a detached command on an active session with progress monitoring, idle and divergence watchdogs, and optional auto_stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "minLength": 1},
+                    "name": {"type": "string", "minLength": 1},
+                    "command": {"type": "string", "minLength": 1},
+                    "progress_path": {"type": "string", "default": ""},
+                    "log_path": {"type": "string", "default": ""},
+                    "proc_pattern": {"type": "string", "default": "", "description": "Optional linear-time regex for the job process; empty tracks the launched PID/PGID."},
+                    "auto_stop": {"type": "boolean", "default": false},
+                    "disable_idle_watchdog": {"type": "boolean", "default": false, "description": "Strongly discouraged: turns off the 5-minute idle watchdog."},
+                },
+                "required": ["session", "name", "command"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_job_status",
+            "description": "Job status, progress, loss, alerts, diagnosis, efficiency_hint, and log tail. extend_auto_stop_sec (60-1800) moves a pending auto-stop deadline to now+N; there is no way to cancel it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "default": ""},
+                    "refresh": {"type": "boolean", "default": true},
+                    "extend_auto_stop_sec": {"type": "integer", "minimum": 60, "maximum": 1800},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_stop_session",
+            "description": "Stop an active Colab session to stop compute-unit billing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"session": {"type": "string", "minLength": 1}},
+                "required": ["session"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_capacity",
+            "description": "GPU/TPU availability, busyness, average waits, and best UTC window per tier.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"hours": {"type": "integer", "default": 168, "minimum": 1, "maximum": 2160}},
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+pub fn tools_list() -> Value {
+    Value::Array(TOOLS.clone())
+}
+
+fn find_tool(name: &str) -> Option<&'static Value> {
+    TOOLS.iter().find(|tool| tool["name"] == name)
+}
+
+fn unknown_tool(name: &str) -> CapabilityValidationError {
+    let mut names: Vec<String> = TOOLS
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    CapabilityValidationError::new(
+        "unknown_tool",
+        format!("unknown tool: '{name}'"),
+        "name",
+        json!(name),
+        json!(names),
+        format!("Call one of the supported tools: {}.", names.join(", ")),
+    )
+}
+
+fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn arg_bool(args: &Map<String, Value>, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn arg_i64(args: &Map<String, Value>, key: &str) -> Option<i64> {
+    args.get(key).and_then(Value::as_i64)
+}
+
+fn invalid_confirm_token(token: &str, failure: &ConfirmationFailure) -> CapabilityValidationError {
+    let (message, hint) = match failure {
+        ConfirmationFailure::Unknown => (
+            "confirm_token is unknown or was already used",
+            "Call fornax_wait_gpu again without confirm_token to get a fresh token.",
+        ),
+        ConfirmationFailure::Expired => (
+            "confirm_token expired",
+            "Tokens live 10 minutes. Call fornax_wait_gpu again without confirm_token to get a fresh one.",
+        ),
+        ConfirmationFailure::Mismatch => (
+            "confirm_token does not match this request",
+            "Repeat the exact same session, tiers, high_mem, and async_wait that produced the token, or request a new token.",
+        ),
+    };
+    CapabilityValidationError::new(
+        "invalid_confirm_token",
+        message,
+        "confirm_token",
+        json!(token),
+        json!("single-use token from the first fornax_wait_gpu call with identical session, tiers, high_mem, async_wait (valid 10 minutes)"),
+        hint,
+    )
+}
+
+fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<Value> {
+    let tiers: Vec<String> = args
+        .get("tiers")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let high_mem = arg_bool(args, "high_mem", false);
+    let async_wait = arg_bool(args, "async_wait", false);
+    let (session, ordered) =
+        ensure_runtime_request_valid(engine.colab.as_ref(), arg_str(args, "session"), &tiers, high_mem)?;
+    let hash = request_hash(&session, &ordered, high_mem, async_wait);
+    let confirm_token = arg_str(args, "confirm_token").trim().to_string();
+
+    if confirm_token.is_empty() {
+        let token = engine.store.issue_confirmation(&hash, now)?;
+        let rates = engine
+            .store
+            .latest_usage()?
+            .map(|usage| usage["rates_cu_per_hour"].clone())
+            .unwrap_or_else(|| json!({}));
+        return Ok(json!({
+            "confirmation_required": true,
+            "confirm_token": token,
+            "expires_in_sec": CONFIRMATION_TTL_SEC as i64,
+            "requested": {
+                "session": session,
+                "tiers": ordered,
+                "high_mem": high_mem,
+                "async_wait": async_wait,
+                "specs": spec_entries(&ordered, &rates),
+            },
+            "checklist": checklist(&ordered),
+        }));
+    }
+
+    if let Err(failure) = engine.store.check_confirmation(&confirm_token, &hash, now)? {
+        return Err(invalid_confirm_token(&confirm_token, &failure).into());
+    }
+    let preflight = validate_preflight(args.get("preflight"), &ordered)?;
+    let warnings = underuse_warnings(&preflight, &ordered);
+    if !warnings.is_empty() && !preflight.acknowledge_underuse {
+        return Ok(json!({
+            "allocated": false,
+            "confirmation_required": true,
+            "confirm_token": confirm_token,
+            "acknowledge_underuse_required": true,
+            "preflight_warnings": warnings,
+            "preflight": preflight.to_json(),
+        }));
+    }
+    if !engine.store.consume_confirmation(&confirm_token, &hash, now)? {
+        return Err(invalid_confirm_token(&confirm_token, &ConfirmationFailure::Unknown).into());
+    }
+
+    let max_wait = arg_i64(args, "max_wait_sec").unwrap_or(900);
+    let poll_interval = arg_i64(args, "poll_interval_sec").unwrap_or(45);
+    let mut result = if async_wait {
+        engine.enqueue_wait(&session, &ordered, high_mem, max_wait, poll_interval, now)?
+    } else {
+        run_sync_wait(engine, &session, &ordered, high_mem, max_wait, poll_interval)?
+    };
+    result["preflight"] = preflight.to_json();
+    if !warnings.is_empty() {
+        result["preflight_warnings"] = json!(warnings);
+        result["preflight_acknowledged"] = json!(true);
+    }
+    Ok(result)
+}
+
+pub fn run_sync_wait(
+    engine: &Engine,
+    session: &str,
+    tiers: &[String],
+    high_mem: bool,
+    max_wait_sec: i64,
+    poll_interval_sec: i64,
+) -> ToolResult<Value> {
+    wait_for_runtime(
+        engine.colab.as_ref(),
+        engine.store.as_ref(),
+        &WaitRequest {
+            session,
+            tiers,
+            high_mem,
+            max_wait_sec: max_wait_sec as f64,
+            poll_interval_sec: poll_interval_sec as f64,
+        },
+        &mut |delay: Duration| std::thread::sleep(delay),
+    )
+}
+
+pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<Value> {
+    let schema = find_tool(name).ok_or_else(|| ToolError::from(unknown_tool(name)))?;
+    let args = validate_tool_arguments(schema, arguments)?;
+    let now = now_ts();
+    match name {
+        "fornax_capabilities" => Ok(engine.colab.capabilities().to_json()),
+        "fornax_overview" => {
+            if arg_bool(&args, "refresh", false) {
+                engine.poll_now()?;
+            }
+            if arg_bool(&args, "verbose", false) {
+                Ok(full_overview(engine, now)?)
+            } else {
+                Ok(compact_overview(engine, now)?)
+            }
+        }
+        "fornax_usage" => {
+            let usage = engine.colab.usage();
+            if usage.ok {
+                engine.store.record_usage(&usage, now)?;
+            }
+            Ok(usage.to_compact_json())
+        }
+        "fornax_sessions" => {
+            if arg_bool(&args, "refresh", true) {
+                engine.poll_now()?;
+            }
+            let sessions = engine.store.list_sessions(true)?;
+            Ok(json!({"sessions": sessions.iter().map(|session| session.to_json(now)).collect::<Vec<_>>()}))
+        }
+        "fornax_wait_gpu" => wait_gpu(engine, &args, now),
+        "fornax_launch_job" => engine.launch_job(LaunchArgs {
+            session: arg_str(&args, "session").to_string(),
+            name: arg_str(&args, "name").to_string(),
+            command: arg_str(&args, "command").to_string(),
+            progress_path: arg_str(&args, "progress_path").to_string(),
+            log_path: arg_str(&args, "log_path").to_string(),
+            proc_pattern: arg_str(&args, "proc_pattern").to_string(),
+            auto_stop: arg_bool(&args, "auto_stop", false),
+            disable_idle_watchdog: arg_bool(&args, "disable_idle_watchdog", false),
+            preflight: None,
+        }),
+        "fornax_job_status" => {
+            if arg_bool(&args, "refresh", true) {
+                engine.poll_now()?;
+            }
+            let job_id = arg_str(&args, "job_id").trim().to_string();
+            if let Some(seconds) = arg_i64(&args, "extend_auto_stop_sec") {
+                if job_id.is_empty() {
+                    return Err(CapabilityValidationError::new(
+                        "invalid_parameter_value",
+                        "extend_auto_stop_sec requires job_id",
+                        "job_id",
+                        json!(job_id),
+                        json!("an existing job_id"),
+                        "Pass the job_id whose pending auto-stop deadline should move.",
+                    )
+                    .into());
+                }
+                engine.extend_auto_stop(&job_id, seconds, now)?;
+            }
+            if job_id.is_empty() {
+                let jobs = engine.store.list_jobs("")?;
+                return Ok(json!({"jobs": jobs.iter().take(30).map(|job| job.summary_json(now)).collect::<Vec<_>>()}));
+            }
+            match engine.store.get_job(&job_id)? {
+                Some(job) => Ok(job.to_json(now)),
+                None => Ok(Value::Null),
+            }
+        }
+        "fornax_stop_session" => Ok(engine.stop_session(arg_str(&args, "session"), now)?.to_json()),
+        "fornax_capacity" => {
+            let hours = arg_i64(&args, "hours").unwrap_or(168);
+            Ok(engine.store.capacity_summary(hours, now)?)
+        }
+        other => Err(unknown_tool(other).into()),
+    }
+}

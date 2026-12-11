@@ -1,27 +1,14 @@
 # Fornax
 
-Agent-first Google Colab runtime orchestrator, GPU availability waiter, training progress monitor, Prometheus/Grafana exporter, and MCP server.
+Agent-first Google Colab runtime orchestrator, GPU availability waiter, training watchdog, Prometheus/Grafana exporter, and MCP server. One static Rust binary.
 
-Fornax sits on top of the official `colab` CLI (`google-colab-cli`) and removes the friction AI coding agents hit when running real workloads on Google Colab: scarce GPU queues, silent idle-reaper kills, leaked runtime proxy tokens, blind log polling, and disconnected dashboards.
+Fornax sits on top of the official `colab` CLI (`google-colab-cli`) and removes the friction AI coding agents hit when running real workloads on Google Colab: scarce GPU queues, forgotten VMs that keep burning compute units, leaked runtime proxy tokens, blind log polling, wasted GPU headroom, and disconnected dashboards.
 
 > **Disclaimer:** Fornax is an independent open-source project under the MIT License. It is not affiliated with, sponsored by, or endorsed by Google LLC. "Google Colab" is a trademark of Google LLC.
 
-## Key Capabilities
+## Install
 
-- **Pre-flight capability guard (`fornax capabilities`, `fornax_capabilities`):** Validates accelerators, machine-shape flags, session names, active session existence, and MCP tool parameters before calling Colab. Blocks incompatible flags such as `--high-mem` on single-shape tiers (`G4`, `H100`, `L4`, `v5e1`, `v6e1`) so agents never misread HTTP 400 flag errors as account-level GPU unavailability.
-- **GPU availability waiter & capacity analytics (`fornax wait`, `fornax capacity`):** Wait for scarce tiers (`H100`, `G4`, `A100`, `L4`, `T4`, `v5e1`, `v6e1`, `CPU`) with ordered fallback and jittered backoff. Every allocation attempt is recorded in SQLite so Fornax reports tier busyness (`low`/`moderate`/`high`), success ratio, average wait time, and congestion by UTC hour.
-- **Live VM hardware telemetry (`fornax sessions`, `fornax-daemon`):** Polls active Colab VMs via bounded remote probes (`nvidia-smi` GPU %, VRAM used/total, temperature, power draw, CPU load, RAM, free disk, top ML processes) while acting as a natural keepalive heartbeat.
-- **Detached job launcher & training progress monitor (`fornax launch`, `fornax status`):** Launches detached workloads cleanly (`setsid`), parses both structured `progress.jsonl` and standard HuggingFace/PyTorch/tqdm logs (`step`, `total_steps`, `progress_pct`, `epoch`, `loss`, `eval_loss`, `lr`, `eta_sec`), flags `CUDA OOM` and `NaN` immediately, and can auto-stop the VM on completion (`--auto-stop`) so idle GPUs stop burning compute units.
-- **Automatic proxy token scrubbing:** Every stdout/stderr stream from `colab` passes through token redaction (`token=[REDACTED]`) before logging, storing, or returning to agents and dashboards.
-- **External dashboard integration:**
-  - **Grafana / Prometheus:** native `/metrics` endpoint + ready-to-import [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
-  - **Custom dashboards:** clean JSON REST API (`/api/overview`, `/api/sessions`, `/api/jobs`, `/api/jobs/{id}/logs`, `/api/capacity`, `POST /api/poll`) + Server-Sent Events (`/api/events`) with optional `FORNAX_TOKEN` Bearer auth.
-- **9 MCP tools (`fornax-mcp`):** `fornax_capabilities`, `fornax_overview`, `fornax_usage`, `fornax_sessions`, `fornax_wait_gpu`, `fornax_launch_job`, `fornax_job_status`, `fornax_stop_session`, `fornax_capacity`.
-- **Self-updater (`fornax update`):** Safe GitHub Releases check and clean git/pip upgrade.
-
-## Quick Start
-
-Requires Python 3.11+ and an authenticated `colab` CLI (`colab usage` working).
+Requires an authenticated `colab` CLI (`colab usage` working) and Rust 1.82 or newer to build.
 
 ```bash
 git clone https://github.com/Deikus-LXXVII/fornax.git
@@ -29,32 +16,60 @@ cd fornax
 ./install.sh
 ```
 
-Wait for a GPU with automatic fallback:
+`install.sh` builds with `cargo build --release`, installs `~/.local/bin/fornax`, and symlinks `fornax-mcp` and `fornax-daemon` to it. The binary behaves according to the name it is invoked by:
+
+| Name | Role |
+| --- | --- |
+| `fornax` | CLI: `capabilities`, `overview`, `usage`, `sessions`, `wait`, `launch`, `status`, `capacity`, `stop`, `serve`, `mcp`, `update`, `doctor`, `setup-mcp`, `--version` |
+| `fornax-mcp` | stdio MCP server (thin client of the daemon) |
+| `fornax-daemon` | background poller plus HTTP/SSE/Prometheus server and Unix socket |
+
+Prebuilt `macos-aarch64` and `linux-x86_64` binaries are attached to each GitHub Release. `fornax update --yes` verifies the SHA-256 digest before replacing the binary.
+
+## What it does
+
+- **Capability guard.** Validates accelerators, `--high-mem` use, session names, regex patterns, and every MCP parameter before calling Colab. `high_mem=true` is valid only for `CPU`, `T4`, `A100`.
+- **GPU waiter and queue.** Ordered fallback with jittered backoff. `async_wait=true` queues up to 12 hours in the daemon and notifies you with a `gpu_allocated` webhook. Capacity history gives busyness, wait times, and the best UTC window per tier.
+- **Two-step allocation.** `fornax_wait_gpu` first returns a single-use `confirm_token`, hardware specs, and a checklist. The second call must repeat the same parameters with the token and a structured `preflight` (micro-batch, grad accumulation, expected VRAM, gradient checkpointing, precision, why not a smaller tier; or CPU workers and workload for CPU). Underusing an 80 to 96 GB GPU returns warnings and needs `acknowledge_underuse`. The `fornax wait` CLI is not gated.
+- **Always-finite auto-stop.** `auto_stop` VMs stop 2 minutes after a job ends, 7 minutes when the T3 Code webhook was delivered. `extend_auto_stop_sec` (60 to 1800) moves the deadline to `now + N`; there is no cancel. A server-side dead-man's switch releases an exited job's VM if your machine goes offline.
+- **Watchdogs.** Idle detection, divergence detection (NaN, loss spike, plateau), and an advisory GPU efficiency advisor (`low_gpu_utilization`, `low_vram_underuse`, with `efficiency_hint` and concrete tuning steps). Only idle detection can stop a VM, and only for `auto_stop` jobs.
+- **Crash diagnosis and archive.** Failed jobs get a `diagnosis` (`cuda_oom`, `host_ram_oom`, `nan_gradient`, `missing_module`, `drive_mount_lost`, `disk_full`, `timeout`, `syntax_error`). Every finished job appends one scrubbed line to `$FORNAX_DATA_DIR/experiments/YYYY-MM.jsonl`.
+- **Token scrubbing.** All `colab` output is redacted before it is stored, logged, or returned.
+- **Compact MCP.** Nine tools, a static `tools/list`, and a default `fornax_overview` under 1.5 KB.
+
+## Usage
 
 ```bash
 fornax wait -s train-qwen --gpu G4 --fallback A100,L4 --max-wait 1800
-```
-
-Launch a detached training job with auto-stop on completion:
-
-```bash
 fornax launch -s train-qwen --name qwen-sft \
   --command "python train.py --out /content/out" \
-  --progress-path /content/out/progress.jsonl \
-  --auto-stop
-```
-
-Start the dashboard/telemetry daemon (`127.0.0.1:8765`):
-
-```bash
+  --progress-path /content/out/progress.jsonl --auto-stop
+fornax overview
 fornax serve
 ```
 
-## Connecting Dashboards
+## Daemon
 
-### Grafana + Prometheus
+`fornax-daemon` polls adaptively (5 s with a running job, 15 s with a pending stop or queued wait, 60 s with an idle VM, 300 s with nothing active; `colab usage` at most every 120 s), serves HTTP on `FORNAX_HOST:FORNAX_PORT` (default `127.0.0.1:8765`), and listens on `$FORNAX_DATA_DIR/daemon.sock` (`0600`). Its log, `$FORNAX_DATA_DIR/daemon.log`, rotates at 5 MB to `daemon.log.1`.
 
-Add a scrape target in `prometheus.yml`:
+| Variable | Purpose |
+| --- | --- |
+| `FORNAX_DATA_DIR` | State directory (default `~/.local/share/fornax`) |
+| `FORNAX_HOST`, `FORNAX_PORT` | Bind address (comma-separated hosts allowed) |
+| `FORNAX_TOKEN` or `FORNAX_USE_KEYCHAIN=1` | Bearer token (Keychain service `fornax-token`); non-loopback binds refuse to start without one unless `FORNAX_ALLOW_UNAUTH_REMOTE=1` |
+| `FORNAX_WEBHOOK_URL` | Local webhook URL; falls back to Keychain service `fornax-webhook`. Never stored, logged, or sent to a VM |
+| `FORNAX_DEADMAN_SEC` | In-VM dead-man's switch heartbeat limit (default 2700, minimum 300) |
+| `FORNAX_COLAB_BIN` | Path to the `colab` CLI |
+
+### Webhook events
+
+`job_completed`, `job_failed`, `idle_job_detected`, `training_diverged`, `low_gpu_utilization`, `low_vram_underuse`, `auto_stop_warning`, `gpu_allocated`, `gpu_wait_timed_out`, `gpu_wait_failed`. Each is a compact JSON `POST` (5 s timeout, one retry) with `event`, `job_id` or `wait_id`, `session`, `status`, `accelerator`, `auto_stop_in_sec`, `alerts`, `diagnosis`, `last_line`.
+
+### HTTP API
+
+`GET /health`, `/metrics`, `/api/overview`, `/api/capabilities`, `/api/sessions?active_only=1`, `/api/jobs?status=`, `/api/jobs/{id}/logs`, `/api/queue`, `/api/capacity?hours=168`, `/api/events` (SSE), and `POST /api/poll`. Send `Authorization: Bearer $FORNAX_TOKEN` when a token is set. Tool calls (`/mcp/call`) exist only on the Unix socket.
+
+### Grafana and Prometheus
 
 ```yaml
 scrape_configs:
@@ -64,33 +79,23 @@ scrape_configs:
       - targets: ["127.0.0.1:8765"]
 ```
 
-Import [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json) into Grafana.
+Import [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
 
-### Custom Web Panels
-
-Proxy `/api/fornax/*` to `http://127.0.0.1:8765` (with `Authorization: Bearer $FORNAX_TOKEN` if `FORNAX_TOKEN` is set):
-
-- `GET /health` — daemon status and last poll timestamp
-- `GET /api/capabilities` — supported accelerators, VRAM, and valid flag combinations probed from the installed `colab` CLI
-- `GET /api/overview` — compute-unit balance, active sessions, jobs, and 7-day GPU capacity summary
-- `GET /api/sessions?active_only=1` — live GPU %, VRAM, temperature, power, CPU, RAM per VM
-- `GET /api/jobs` — tracked jobs with progress %, step, loss, alerts, and status
-- `GET /api/jobs/{job_id}/logs` — scrubbed tail logs and alerts
-- `GET /api/capacity?hours=168` — allocation success ratio, busyness, and wait times per tier and UTC hour
-- `GET /api/events` — Server-Sent Events (`event: overview`)
-- `POST /api/poll` — trigger an immediate refresh
-
-Non-loopback binds refuse to start without `FORNAX_TOKEN` (unless `FORNAX_ALLOW_UNAUTH_REMOTE=1` is set).
-
-## Agent Integration (MCP)
-
-Print ready-to-paste MCP config:
+## Agent integration (MCP)
 
 ```bash
-fornax setup-mcp --client generic   # or --client claude | --client codex
+fornax setup-mcp --client generic   # or claude | codex
 ```
 
-See [AGENT_SETUP.md](AGENT_SETUP.md) for the deterministic agent onboarding checklist.
+`fornax-mcp` forwards every tool call to the running daemon over `daemon.sock` and runs in-process only when the daemon is offline, so restarting the daemon upgrades behavior for every open agent session. See [AGENT_SETUP.md](AGENT_SETUP.md).
+
+## Development
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
 
 ## License
 

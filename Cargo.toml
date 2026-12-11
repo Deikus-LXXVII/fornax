@@ -1,0 +1,31 @@
+[package]
+name = "fornax"
+version = "1.0.0"
+edition = "2021"
+description = "Agent-first Google Colab runtime orchestrator, GPU waiter, training watchdog, Prometheus exporter, and MCP server."
+license = "MIT"
+repository = "https://github.com/Deikus-LXXVII/fornax"
+rust-version = "1.82"
+
+[lib]
+name = "fornax"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fornax"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+signal-hook = "0.3"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = "z"
+panic = "abort"

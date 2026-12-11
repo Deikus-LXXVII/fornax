@@ -1,0 +1,240 @@
+use crate::capabilities::{validate_runtime_request, validate_session_name};
+use crate::colab::Colab;
+use crate::errors::{ToolError, ToolResult};
+use crate::store::{CapacityEvent, Store};
+use crate::util::{now_ts, random_unit, truncate_chars};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+pub struct AttemptContext<'a> {
+    pub colab: &'a dyn Colab,
+    pub store: &'a Store,
+    pub session: &'a str,
+    pub high_mem: bool,
+    pub base_elapsed_sec: f64,
+    pub started: Instant,
+}
+
+impl AttemptContext<'_> {
+    fn elapsed(&self) -> f64 {
+        self.base_elapsed_sec + self.started.elapsed().as_secs_f64()
+    }
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+pub fn attempt_tier(
+    context: &AttemptContext<'_>,
+    tier: &str,
+    attempt_num: u32,
+    attempts: &mut Vec<Value>,
+) -> ToolResult<Option<Value>> {
+    let tier_started = Instant::now();
+    let outcome = context.colab.create_session(context.session, tier, context.high_mem)?;
+    let elapsed = context.elapsed();
+
+    if outcome.timed_out {
+        let check = context.colab.list_sessions();
+        if check.ok {
+            if let Some(live) = check.find_active(context.session) {
+                context.store.record_capacity_event(
+                    &CapacityEvent {
+                        accelerator: tier,
+                        success: true,
+                        capacity_limited: false,
+                        wait_sec: elapsed,
+                        session_name: context.session,
+                        note: "allocated_after_timeout",
+                    },
+                    now_ts(),
+                )?;
+                return Ok(Some(json!({
+                    "allocated": true,
+                    "session": context.session,
+                    "accelerator": if live.accelerator.is_empty() { tier } else { live.accelerator.as_str() },
+                    "wait_sec": round1(elapsed),
+                    "attempts": attempts,
+                })));
+            }
+        }
+    }
+
+    if outcome.ok || outcome.capacity_limited {
+        let note = if outcome.ok {
+            "allocated".to_string()
+        } else {
+            truncate_chars(&outcome.output, 200)
+        };
+        context.store.record_capacity_event(
+            &CapacityEvent {
+                accelerator: tier,
+                success: outcome.ok,
+                capacity_limited: outcome.capacity_limited,
+                wait_sec: if outcome.ok { elapsed } else { tier_started.elapsed().as_secs_f64() },
+                session_name: context.session,
+                note: &note,
+            },
+            now_ts(),
+        )?;
+    }
+    attempts.push(json!({
+        "attempt": attempt_num,
+        "tier": tier,
+        "ok": outcome.ok,
+        "capacity_limited": outcome.capacity_limited,
+        "invalid_request": outcome.invalid_request,
+        "elapsed_sec": round1(elapsed),
+    }));
+
+    let failure = |extra: Value| -> Value {
+        let mut base = json!({
+            "allocated": false,
+            "wait_sec": round1(elapsed),
+            "attempts": attempts,
+        });
+        if let (Some(target), Some(source)) = (base.as_object_mut(), extra.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        base
+    };
+
+    if outcome.ok {
+        return Ok(Some(json!({
+            "allocated": true,
+            "session": context.session,
+            "accelerator": outcome.accelerator,
+            "wait_sec": round1(elapsed),
+            "attempts": attempts,
+        })));
+    }
+    if outcome.auth_required {
+        return Ok(Some(failure(json!({"auth_required": true, "error": outcome.output}))));
+    }
+    if outcome.quota_exceeded {
+        return Ok(Some(failure(json!({"quota_exceeded": true, "error": outcome.output}))));
+    }
+    if outcome.invalid_request {
+        return Ok(Some(failure(json!({
+            "invalid_request": true,
+            "error": outcome.output,
+            "hint": format!(
+                "Colab rejected the request for {tier} with HTTP 400. Inspect fornax_capabilities and verify parameters or account tier eligibility before assuming temporary GPU unavailability."
+            ),
+        }))));
+    }
+    if !outcome.capacity_limited && !outcome.timed_out {
+        return Ok(Some(failure(json!({"error": outcome.output}))));
+    }
+    Ok(None)
+}
+
+pub fn existing_session_result(colab: &dyn Colab, session: &str) -> Option<Value> {
+    let existing = colab.list_sessions();
+    if !existing.ok {
+        return None;
+    }
+    existing.find_active(session).map(|live| {
+        json!({
+            "allocated": true,
+            "reused": true,
+            "session": session,
+            "accelerator": if live.accelerator.is_empty() { "CPU" } else { live.accelerator.as_str() },
+            "wait_sec": 0.0,
+            "attempts": [],
+        })
+    })
+}
+
+pub struct WaitRequest<'a> {
+    pub session: &'a str,
+    pub tiers: &'a [String],
+    pub high_mem: bool,
+    pub max_wait_sec: f64,
+    pub poll_interval_sec: f64,
+}
+
+pub fn wait_for_runtime(
+    colab: &dyn Colab,
+    store: &Store,
+    request: &WaitRequest<'_>,
+    sleep: &mut dyn FnMut(Duration),
+) -> ToolResult<Value> {
+    let clean_session = validate_session_name(request.session)?;
+    let caps = colab.capabilities();
+    let ordered_tiers = validate_runtime_request(request.tiers, request.high_mem, Some(&caps))?;
+    let started = Instant::now();
+    let mut attempts: Vec<Value> = Vec::new();
+    let mut attempt_num: u32 = 0;
+
+    if let Some(reused) = existing_session_result(colab, &clean_session) {
+        return Ok(reused);
+    }
+
+    let timed_out = |attempts: &Vec<Value>| {
+        json!({
+            "allocated": false,
+            "timed_out": true,
+            "wait_sec": round1(started.elapsed().as_secs_f64()),
+            "attempts": attempts,
+        })
+    };
+
+    loop {
+        attempt_num += 1;
+        for tier in &ordered_tiers {
+            if attempt_num > 1 && started.elapsed().as_secs_f64() >= request.max_wait_sec {
+                return Ok(timed_out(&attempts));
+            }
+            let context = AttemptContext {
+                colab,
+                store,
+                session: &clean_session,
+                high_mem: request.high_mem,
+                base_elapsed_sec: 0.0,
+                started,
+            };
+            if let Some(result) = attempt_tier(&context, tier, attempt_num, &mut attempts)? {
+                return Ok(result);
+            }
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed >= request.max_wait_sec {
+            return Ok(timed_out(&attempts));
+        }
+        let jitter = 0.85 + 0.30 * random_unit();
+        let delay = (request.poll_interval_sec * jitter)
+            .max(1.0)
+            .min((request.max_wait_sec - elapsed).max(0.1));
+        sleep(Duration::from_secs_f64(delay));
+    }
+}
+
+pub fn queue_failure_message(result: &Value) -> String {
+    let text = result
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| result.get("hint").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "allocation failed".to_string());
+    let kind = ["auth_required", "quota_exceeded", "invalid_request"]
+        .iter()
+        .find(|flag| result.get(**flag).and_then(Value::as_bool) == Some(true))
+        .map_or("error", |flag| *flag);
+    truncate_chars(&format!("{kind}: {text}"), 400)
+}
+
+pub fn ensure_runtime_request_valid(
+    colab: &dyn Colab,
+    session: &str,
+    tiers: &[String],
+    high_mem: bool,
+) -> Result<(String, Vec<String>), ToolError> {
+    let clean_session = validate_session_name(session)?;
+    let caps = colab.capabilities();
+    let ordered = validate_runtime_request(tiers, high_mem, Some(&caps))?;
+    Ok((clean_session, ordered))
+}

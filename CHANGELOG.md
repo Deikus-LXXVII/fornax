@@ -1,25 +1,60 @@
-# Changelog
+## 1.0.0
+
+Fornax is now a single pure-Rust binary. The Python package is gone; the SQLite database, HTTP routes, and MCP tool names are compatible with 0.2.1.
+
+### Packaging
+
+- One multi-call binary: `fornax` (CLI), `fornax-mcp` (stdio MCP server), and `fornax-daemon` (poller plus HTTP/SSE/Prometheus server) are the same executable dispatched on `argv[0]`.
+- `install.sh` builds with `cargo build --release` and symlinks `fornax-mcp` and `fornax-daemon` to `fornax`. CI builds and tests on Linux and macOS; tagged releases publish prebuilt `macos-aarch64` and `linux-x86_64` binaries with SHA-256 files, and `fornax update --yes` verifies the digest before replacing the binary.
+- Release profile: `lto`, `strip`, `codegen-units = 1`.
+
+### Storage
+
+- Existing `usage_snapshots`, `capacity_events`, `sessions`, and `jobs` tables are kept. Idempotent migrations add `sessions.auto_stop_after_ts`, `sessions.auto_stop_reason`, and the new `jobs` columns for grace windows, watchdogs, webhooks, diagnosis, loss history, and efficiency state.
+- New tables: `gpu_wait_queue` and `pending_confirmations`.
+- Data directory is `0700`, the database `0600`.
+
+### Auto-stop is always finite
+
+- `auto_stop` VMs stop `auto_stop_grace_sec = 120` seconds after a job finishes. A delivered `job_failed` or `job_completed` webhook extends that to 420 seconds.
+- `fornax_job_status` accepts `extend_auto_stop_sec` (60 to 1800). The deadline is always `now + N`, so extensions never stack, and an extension above 300 seconds sends one `auto_stop_warning` five minutes before the stop.
+- There is no tool to cancel or pause an auto-stop.
+- Launching a job on a session clears its pending stop first and restores it if the launch fails.
+
+### Daemon
+
+- The poll interval adapts: 5 s with a running job, 15 s with a pending stop or queued wait, 60 s with an idle VM, 300 s with nothing active. `colab usage` runs at most every 120 s.
+- Local webhook (`FORNAX_WEBHOOK_URL` or Keychain service `fornax-webhook`) for `job_failed`, `job_completed`, `idle_job_detected`, `training_diverged`, `low_gpu_utilization`, `low_vram_underuse`, `auto_stop_warning`, `gpu_allocated`, `gpu_wait_timed_out`, and `gpu_wait_failed`. The URL is never stored, logged, or sent to a VM.
+- Idle watchdog (on by default; `disable_idle_watchdog` opts out): five minutes of low GPU/CPU load with unchanged `(step, last_line)` raises `idle_job_detected` and schedules the stop for `auto_stop` jobs.
+- Divergence watchdog: NaN or Inf loss, a 3x spike held for five readings, or a 15-step plateau raises one `training_diverged` webhook. It never stops the job.
+- GPU efficiency advisor: sustained low GPU utilization or VRAM use attaches an `efficiency_hint` (`underutilized_vram_and_compute`, `cpu_dataloader_bottleneck`, or `sync_or_loop_overhead`) with concrete recommendations. It is advisory and never stops a job.
+- Crash diagnosis (`cuda_oom`, `host_ram_oom`, `nan_gradient`, `missing_module`, `drive_mount_lost`, `disk_full`, `timeout`, `syntax_error`), best UTC window per tier in `fornax_capacity`, and one scrubbed JSON line per finished job in `experiments/YYYY-MM.jsonl` (`0600`).
+- Dead-man's switch inside the VM: every probe touches `/tmp/.fornax_hb`. Once a job has exited, no other tracked job is alive, and the heartbeat is older than `FORNAX_DEADMAN_SEC` (default 2700), the VM releases itself. It never touches a running job.
+- Asynchronous GPU queue: `fornax_wait_gpu` with `async_wait=true` accepts `max_wait_sec` up to 43200, returns immediately, and the daemon allocates later. A fresh allocation carries a 7-minute auto-stop safety net until a job is launched.
+- Unix socket `daemon.sock` (`0600`) beside the database. The daemon log rotates at 5 MB.
+
+### MCP
+
+- `fornax-mcp` is a thin client: every tool call goes to the running daemon over `daemon.sock`, and runs in-process only when the daemon is offline. Restarting the daemon upgrades all open sessions.
+- `tools/list` is static and starts no `colab` process. `fornax_overview` is compact (under 1.5 KB); `verbose=true` returns the full dump.
+- `fornax_wait_gpu` is two-step. The first call validates and returns a single-use `confirm_token` (10 minute TTL, bound to session, tiers, `high_mem`, `async_wait`), hardware specs, and a checklist. The second call needs the token plus a structured `preflight` object. Underusing an 80 to 96 GB GPU returns warnings and requires `acknowledge_underuse`. Mismatched or expired tokens fail with `invalid_confirm_token`. The `fornax wait` CLI is unchanged.
+- Progress parsing ignores loader bars such as `Loading weights: 100%` so they are never read as job progress.
+
+### Changed
+
+- `FORNAX_POLL_SEC` and `fornax serve --interval` are removed; polling is adaptive.
+- `fornax_wait_gpu` tier names are no longer an enum in the tool schema, so newer Colab accelerators pass through; the capability guard still validates them.
+- Job `proc_pattern` is validated as a linear-time regular expression (no lookaround or backreferences).
 
 ## 0.2.1
 
-- Fix premature VM auto-stop caused by literal substring matching on `proc_pattern` and single-poll misses:
-  - Track the launched wrapper process PID/PGID (`launcher_pid`) automatically as the authoritative liveness signal (works during setup phases like `rclone`/`pip` and when `proc_pattern` is omitted).
-  - Match `proc_pattern` as a regular expression (`re.search(..., re.I)`, validated pre-flight) instead of literal substring (`pat in ln`), and stop defaulting empty `proc_pattern` to the job slug.
-  - Require 2 consecutive missed probes after a 90 s startup grace window before declaring an unmarked process dead; treat `ps` failures as unknown (`None`) instead of dead (`False`).
-  - Keep immediate `auto_stop` on explicit `__FORNAX_DONE__` and `__FORNAX_FAILED__` markers.
+- Fix premature VM auto-stop caused by literal substring matching on `proc_pattern` and single-poll misses.
 
 ## 0.2.0
 
-- Add pre-flight capability registry and strict validator (`fornax/capabilities.py`): blocks nonexistent accelerators, invalid flag combinations (such as `--high-mem` on single-shape tiers `G4`, `H100`, `L4`, `v5e1`, `v6e1`), unknown MCP parameters (`additionalProperties: false`), invalid session names, and calls against nonexistent active sessions.
-- Dynamically probe installed `colab new --help` to match the local CLI's actual supported accelerators and flags.
-- Classify HTTP 400 responses separately as `invalid_request` so bad parameters are never misdiagnosed as temporary GPU congestion or account unavailability.
-- Add `fornax_capabilities` MCP tool (9 tools total), `fornax capabilities` CLI subcommand, and `GET /api/capabilities` daemon endpoint.
+- Add pre-flight capability registry and strict validator, probing `colab new --help` for the installed CLI's accelerators and flags.
+- Classify HTTP 400 as `invalid_request`. Add `fornax_capabilities`, `fornax capabilities`, and `GET /api/capabilities`.
 
 ## 0.1.0
 
-- Initial public MIT release of **Fornax**.
-- Token-scrubbing wrapper around `colab` CLI (`usage`, `sessions`, `new`, `stop`, `exec`).
-- Ordered GPU/TPU availability waiter (`fornax wait`) and SQLite capacity/busyness analyzer (`fornax capacity`).
-- Remote VM telemetry probe (`nvidia-smi`, CPU, RAM, disk, ML processes) and training progress parser (`progress.jsonl`, HF/PyTorch/tqdm logs, CUDA OOM & NaN detection).
-- Detached job launcher with optional auto-stop on completion/failure.
-- Background HTTP/SSE/Prometheus daemon (`fornax-daemon`), Grafana dashboard template, 8-tool MCP server (`fornax-mcp`), and GitHub Releases updater.
+- Initial public MIT release of Fornax.
