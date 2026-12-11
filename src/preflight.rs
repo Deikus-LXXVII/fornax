@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 pub const BIG_GPU_TIERS: [&str; 3] = ["A100", "G4", "H100"];
-pub const BIG_GPU_MIN_EXPECTED_VRAM_GB: f64 = 25.0;
+pub const BIG_GPU_MIN_VRAM_FRACTION: f64 = 0.35;
 pub const PRECISIONS: [&str; 6] = ["bf16", "fp16", "fp32", "fp8", "int4", "int8"];
 
 pub fn tier_hardware(tier: &str) -> (Option<f64>, Option<f64>) {
@@ -21,12 +21,21 @@ pub fn is_cpu_only(tiers: &[String]) -> bool {
     tiers.iter().all(|tier| tier == "CPU")
 }
 
-pub fn request_hash(session: &str, tiers: &[String], high_mem: bool, async_wait: bool) -> String {
+pub fn request_hash(
+    session: &str,
+    tiers: &[String],
+    high_mem: bool,
+    async_wait: bool,
+    max_wait_sec: i64,
+    poll_interval_sec: i64,
+) -> String {
     let canonical = json!({
         "session": session,
         "tiers": tiers,
         "high_mem": high_mem,
         "async_wait": async_wait,
+        "max_wait_sec": max_wait_sec,
+        "poll_interval_sec": poll_interval_sec,
     })
     .to_string();
     let digest = Sha256::digest(canonical.as_bytes());
@@ -304,7 +313,17 @@ pub fn validate_preflight(raw: Option<&Value>, tiers: &[String]) -> ValidationRe
 }
 
 pub fn underuse_warnings(preflight: &Preflight, tiers: &[String]) -> Vec<String> {
-    let Some(primary) = tiers.first().filter(|tier| BIG_GPU_TIERS.contains(&tier.as_str())) else {
+    let Some((target_tier, vram_gb)) = tiers
+        .iter()
+        .filter_map(|tier| {
+            if !BIG_GPU_TIERS.contains(&tier.as_str()) {
+                return None;
+            }
+            let (vram, _) = tier_hardware(tier);
+            Some((tier.as_str(), vram.unwrap_or(80.0)))
+        })
+        .max_by(|left, right| left.1.total_cmp(&right.1))
+    else {
         return Vec::new();
     };
     let (Some(expected_vram), Some(micro_batch), Some(checkpointing)) = (
@@ -314,16 +333,15 @@ pub fn underuse_warnings(preflight: &Preflight, tiers: &[String]) -> Vec<String>
     ) else {
         return Vec::new();
     };
-    let low_vram = expected_vram < BIG_GPU_MIN_EXPECTED_VRAM_GB;
+    let min_vram = (vram_gb * BIG_GPU_MIN_VRAM_FRACTION).round();
+    let low_vram = expected_vram < vram_gb * BIG_GPU_MIN_VRAM_FRACTION;
     let tiny_batch_checkpointing = micro_batch <= 2 && checkpointing;
     if !low_vram && !tiny_batch_checkpointing {
         return Vec::new();
     }
-    let (vram_gb, _) = tier_hardware(primary);
-    let vram_gb = vram_gb.unwrap_or(80.0);
     let left_pct = (100.0 * (1.0 - expected_vram / vram_gb)).max(0.0);
     let mut warnings = vec![format!(
-        "Target {primary} has {vram_gb:.0} GB VRAM but the plan uses about {expected_vram:.1} GB: roughly {left_pct:.0}% of VRAM (>65% when expected_vram_gb < 25) is left on the table, which also wastes paid compute."
+        "Target {target_tier} has {vram_gb:.0} GB VRAM but the plan uses about {expected_vram:.1} GB: roughly {left_pct:.0}% of VRAM (>65% when expected_vram_gb < {min_vram:.0} GB) is left on the table, which also wastes paid compute."
     )];
     if tiny_batch_checkpointing {
         warnings.push(format!(
@@ -358,12 +376,14 @@ mod tests {
 
     #[test]
     fn request_hash_binds_every_field() {
-        let base = request_hash("s", &tiers(&["A100"]), false, false);
-        assert_eq!(base, request_hash("s", &tiers(&["A100"]), false, false));
-        assert_ne!(base, request_hash("s2", &tiers(&["A100"]), false, false));
-        assert_ne!(base, request_hash("s", &tiers(&["L4"]), false, false));
-        assert_ne!(base, request_hash("s", &tiers(&["A100"]), true, false));
-        assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, true));
+        let base = request_hash("s", &tiers(&["A100"]), false, false, 900, 45);
+        assert_eq!(base, request_hash("s", &tiers(&["A100"]), false, false, 900, 45));
+        assert_ne!(base, request_hash("s2", &tiers(&["A100"]), false, false, 900, 45));
+        assert_ne!(base, request_hash("s", &tiers(&["L4"]), false, false, 900, 45));
+        assert_ne!(base, request_hash("s", &tiers(&["A100"]), true, false, 900, 45));
+        assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, true, 900, 45));
+        assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, false, 43200, 45));
+        assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, false, 900, 60));
     }
 
     #[test]
@@ -440,6 +460,19 @@ mod tests {
         tiny_checkpointed["gradient_checkpointing"] = json!(true);
         let parsed = validate_preflight(Some(&tiny_checkpointed), &tiers(&["G4"])).unwrap();
         assert!(!underuse_warnings(&parsed, &tiers(&["G4", "A100"])).is_empty());
+        assert!(!underuse_warnings(&parsed, &tiers(&["L4", "A100"])).is_empty());
+        let g4_30gb = validate_preflight(
+            Some(&json!({
+                "micro_batch_size": 8,
+                "expected_vram_gb": 30.0,
+                "gradient_checkpointing": false,
+                "precision": "bf16",
+                "why_not_smaller_tier": "need memory",
+            })),
+            &tiers(&["G4"]),
+        )
+        .unwrap();
+        assert!(!underuse_warnings(&g4_30gb, &tiers(&["G4"])).is_empty());
 
         let mut acknowledged = low_vram.clone();
         acknowledged["acknowledge_underuse"] = json!(true);

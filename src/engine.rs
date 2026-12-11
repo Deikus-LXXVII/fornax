@@ -36,6 +36,7 @@ pub const EXTEND_MIN_SEC: i64 = 60;
 pub const EXTEND_MAX_SEC: i64 = 1800;
 pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
 pub const WARNING_LEAD_SEC: f64 = 300.0;
+const WARNING_RETRY_COOLDOWN_SEC: f64 = 30.0;
 
 pub const POLL_RUNNING_SEC: u64 = 5;
 pub const POLL_PENDING_SEC: u64 = 15;
@@ -84,6 +85,7 @@ impl Waker {
 struct PollState {
     last_usage_ts: f64,
     last_probe: HashMap<String, f64>,
+    last_warning_attempt: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +109,7 @@ pub struct Engine {
     pub waker: Arc<Waker>,
     pub queue_waker: Arc<Waker>,
     poll_state: Mutex<PollState>,
+    session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_poll: Mutex<Value>,
     queue_processor_active: AtomicBool,
 }
@@ -167,9 +170,18 @@ impl Engine {
             waker: Arc::new(Waker::default()),
             queue_waker: Arc::new(Waker::default()),
             poll_state: Mutex::new(PollState::default()),
+            session_locks: Mutex::new(HashMap::new()),
             last_poll: Mutex::new(json!({"ts": null, "result": null, "error": null})),
             queue_processor_active: AtomicBool::new(false),
         }
+    }
+
+    fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.session_locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(session.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn set_queue_processor_active(&self, active: bool) {
@@ -293,7 +305,7 @@ impl Engine {
             }
 
             self.store.ensure_pending_deadlines(now)?;
-            webhooks_sent += self.send_stop_warnings(now)?;
+            webhooks_sent += self.send_stop_warnings(state, now)?;
 
             let mut due_sessions: Vec<String> = Vec::new();
             for session_name in self.store.stop_candidate_sessions()? {
@@ -306,6 +318,8 @@ impl Engine {
                 }
             }
             for session_name in due_sessions {
+                let lock = self.session_lock(&session_name);
+                let _session_guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !self.store.is_session_due_for_stop(&session_name, now)? {
                     continue;
                 }
@@ -428,14 +442,22 @@ impl Engine {
         let _ = append_experiment(&self.cfg.experiments_dir(), &record, now);
     }
 
-    fn send_stop_warnings(&self, now: f64) -> ToolResult<usize> {
+    fn send_stop_warnings(&self, state: &mut PollState, now: f64) -> ToolResult<usize> {
         let mut sent = 0;
         for job in self.store.jobs_needing_warning(now)? {
+            if let Some(&last_attempt) = state.last_warning_attempt.get(&job.job_id) {
+                if (now - last_attempt) < WARNING_RETRY_COOLDOWN_SEC {
+                    continue;
+                }
+            }
             let remaining = job.stop_after_ts.map(|deadline| (deadline - now).max(0.0).round());
             if self.notify_job(&job, "auto_stop_warning", remaining, Vec::new()) {
                 sent += 1;
+                state.last_warning_attempt.remove(&job.job_id);
+                self.store.mark_warned(&job.job_id, now)?;
+            } else {
+                state.last_warning_attempt.insert(job.job_id.clone(), now);
             }
-            self.store.mark_warned(&job.job_id, now)?;
         }
         Ok(sent)
     }
@@ -621,7 +643,7 @@ impl Engine {
     }
 
     pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
-        let clean_session = self.verify_active_session(&args.session)?;
+        let requested_session = validate_existing_session_arg(&args.session)?;
         non_empty_argument("name", &args.name, "non-empty string", "Provide a short descriptive job name such as 'train-lora'.")?;
         non_empty_argument(
             "command",
@@ -630,6 +652,9 @@ impl Engine {
             "Provide the shell command to run inside the Colab VM.",
         )?;
         let clean_pattern = validate_proc_pattern(&args.proc_pattern)?;
+        let session_mutex = self.session_lock(&requested_session);
+        let _session_guard = session_mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let clean_session = self.verify_active_session(&requested_session)?;
         let job_id = format!("job-{}", random_hex(5));
         let slug: String = args
             .name
@@ -649,24 +674,18 @@ impl Engine {
         };
         let launcher = build_launcher_script(&plan);
 
-        let snapshot = self.store.snapshot_and_clear_stop_state(&clean_session)?;
-        let executed = self.colab.exec_python(&clean_session, &launcher, 45);
-        let result = match executed {
+        let result = match self.colab.exec_python(&clean_session, &launcher, 45) {
             Ok(result) if result.ok() => result,
             Ok(result) => {
-                self.store.restore_stop_state(&snapshot)?;
                 return Err(ToolError::Runtime(format!(
                     "failed to launch detached job on {clean_session}: {}",
                     truncate_chars(&result.combined(), 400)
                 )));
             }
-            Err(error) => {
-                self.store.restore_stop_state(&snapshot)?;
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         };
         let launcher_pid = parse_launcher_pid(&result.stdout);
-        let created = self.store.create_job(
+        let job = self.store.create_job_and_clear_stop_state(
             NewJob {
                 job_id: Some(job_id),
                 name: args.name.trim().to_string(),
@@ -682,14 +701,7 @@ impl Engine {
                 preflight: args.preflight,
             },
             now_ts(),
-        );
-        let job = match created {
-            Ok(job) => job,
-            Err(error) => {
-                self.store.restore_stop_state(&snapshot)?;
-                return Err(error.into());
-            }
-        };
+        )?;
         self.waker.wake();
         Ok(json!({
             "launched": true,

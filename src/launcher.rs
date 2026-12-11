@@ -189,7 +189,7 @@ with open(os.path.join(__PIDS_DIR__, __JOB_ID__), 'w') as handle:
     handle.write(str(proc.pid))
 with open(__HB__, 'a'):
     os.utime(__HB__, None)
-subprocess.Popen(['python3', '-c', __DEADMAN__], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+subprocess.Popen(['python3', '-c', __DEADMAN__, '--fornax-deadman'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
 print('__FORNAX_LAUNCH__' + json.dumps({'pid': proc.pid, 'log_path': __LOG__}))
 "#;
 

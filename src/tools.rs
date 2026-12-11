@@ -204,9 +204,11 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
         .unwrap_or_default();
     let high_mem = arg_bool(args, "high_mem", false);
     let async_wait = arg_bool(args, "async_wait", false);
+    let max_wait = arg_i64(args, "max_wait_sec").unwrap_or(900);
+    let poll_interval = arg_i64(args, "poll_interval_sec").unwrap_or(45);
     let (session, ordered) =
         ensure_runtime_request_valid(engine.colab.as_ref(), arg_str(args, "session"), &tiers, high_mem)?;
-    let hash = request_hash(&session, &ordered, high_mem, async_wait);
+    let hash = request_hash(&session, &ordered, high_mem, async_wait, max_wait, poll_interval);
     let confirm_token = arg_str(args, "confirm_token").trim().to_string();
 
     if confirm_token.is_empty() {
@@ -225,6 +227,8 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
                 "tiers": ordered,
                 "high_mem": high_mem,
                 "async_wait": async_wait,
+                "max_wait_sec": max_wait,
+                "poll_interval_sec": poll_interval,
                 "specs": spec_entries(&ordered, &rates),
             },
             "checklist": checklist(&ordered),
@@ -250,8 +254,6 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
         return Err(invalid_confirm_token(&confirm_token, &ConfirmationFailure::Unknown).into());
     }
 
-    let max_wait = arg_i64(args, "max_wait_sec").unwrap_or(900);
-    let poll_interval = arg_i64(args, "poll_interval_sec").unwrap_or(45);
     let mut result = if async_wait {
         engine.enqueue_wait(&session, &ordered, high_mem, max_wait, poll_interval, now)?
     } else {

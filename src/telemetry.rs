@@ -31,7 +31,7 @@ static NAN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static FAILED_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__FORNAX_FAILED__(?::([A-Za-z0-9_-]+))?:(\d+)").expect("failed marker"));
 static LOADER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    ci(r"^\s*(?:loading weights|loading checkpoint|downloading|fetching|generating|map:|resolving|uploading|saving checkpoint|tokenizing)")
+    ci(r"(?:^|[\s\[\]:|-])(?:(?:loading\s+(?:weights|checkpoint|shards|model)|downloading|fetching|generating|resolving|uploading|saving\s+checkpoint|tokenizing)\b|map:)")
 });
 static NONFINITE_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-?(?:NaN|Infinity)").expect("nonfinite regex"));
@@ -100,7 +100,7 @@ try:
         ps_out = subprocess.check_output(['ps', '-eo', 'pid=,pgid=,stat=,pcpu=,pmem=,etime=,args='], text=True, stderr=subprocess.DEVNULL, errors='replace', timeout=10)
     for ln in ps_out.splitlines():
         stripped = ln.strip()
-        if not stripped or '__FORNAX_PROBE__' in stripped:
+        if not stripped or '__FORNAX_PROBE__' in stripped or '--fornax-deadman' in stripped:
             continue
         parts = stripped.split(None, 6)
         if len(parts) < 7:
@@ -129,7 +129,7 @@ def match_pattern(pat, entries):
     for pid, pgid, stat, args in entries:
         if stat.startswith('Z'):
             continue
-        if any(k in args for k in ('ipykernel', 'colab_kernel', 'jupyter-notebook', 'jupyter-server')):
+        if any(k in args for k in ('ipykernel', 'colab_kernel', 'jupyter-notebook', 'jupyter-server', '--fornax-deadman', '/tmp/.fornax_hb')):
             continue
         sample = args[:512]
         if pat_l in sample.lower():
@@ -644,6 +644,9 @@ mod tests {
 
         let carriage = lines(&["Loading weights:  40%|████\rLoading weights: 100%|██████████|"]);
         assert_eq!(parse_training_progress(&[], &carriage, "", "").progress_pct, None);
+
+        let prefixed = lines(&["INFO Loading weights: 100%|██████████| 291/291"]);
+        assert_eq!(parse_training_progress(&[], &prefixed, "", "").progress_pct, None);
 
         let genuine = lines(&["Epoch 1: 37%|███▋      | 37/100"]);
         assert_eq!(parse_training_progress(&[], &genuine, "", "").progress_pct, Some(37.0));

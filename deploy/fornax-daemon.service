@@ -4,13 +4,13 @@ After=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/fornax/env
+EnvironmentFile=-%h/.config/fornax/env
 Environment=FORNAX_HOST=127.0.0.1
 Environment=FORNAX_PORT=8765
-ExecStart=/usr/local/bin/fornax-daemon
+ExecStart=%h/.local/bin/fornax-daemon
 Restart=on-failure
 RestartSec=10
 Nice=10
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

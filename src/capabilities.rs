@@ -413,6 +413,24 @@ pub fn validate_proc_pattern(pattern: &str) -> ValidationResult<String> {
             "Remove trailing '|' or optional-only quantifiers in proc_pattern, or omit it to track PID/PGID automatically.",
         ));
     }
+    let ci_compiled = Regex::new(&format!("(?i){cleaned}")).unwrap_or(compiled);
+    const GENERIC_VM_CMDLINES: [&str; 7] = [
+        "python",
+        "python3",
+        "/usr/bin/python3 -c pass",
+        "/usr/bin/python3 -m colab",
+        "/bin/bash -lc true",
+        "/bin/sh -c true",
+        "systemd",
+    ];
+    if GENERIC_VM_CMDLINES.iter().any(|sample| ci_compiled.is_match(sample)) {
+        return Err(proc_pattern_error(
+            format!("proc_pattern '{cleaned}' is too generic and matches background VM processes"),
+            json!(cleaned),
+            "job-specific script or module name regex (must not match bare python, bash, sh, or wildcard '.')",
+            "Use a job-specific script or module name in proc_pattern (e.g. 'train_s2.py|eval_s2.py'), or omit it to track PID/PGID automatically.",
+        ));
+    }
     Ok(cleaned.to_string())
 }
 
@@ -783,6 +801,11 @@ mod tests {
         assert_eq!(validate_proc_pattern("  ").unwrap(), "");
         assert_eq!(validate_proc_pattern("train_s2|arachne_s2").unwrap(), "train_s2|arachne_s2");
         assert!(validate_proc_pattern(&"a".repeat(300)).is_err());
+        assert_eq!(validate_proc_pattern("python").unwrap_err().invalid_field, "proc_pattern");
+        assert_eq!(validate_proc_pattern("python3").unwrap_err().invalid_field, "proc_pattern");
+        assert_eq!(validate_proc_pattern(".").unwrap_err().invalid_field, "proc_pattern");
+        assert_eq!(validate_proc_pattern(".+").unwrap_err().invalid_field, "proc_pattern");
+        assert_eq!(validate_proc_pattern("bash").unwrap_err().invalid_field, "proc_pattern");
     }
 
     #[test]

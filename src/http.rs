@@ -138,10 +138,14 @@ pub fn write_response<W: Write>(writer: &mut W, code: u16, content_type: &str, b
 }
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+    use sha2::{Digest, Sha256};
+    let left_digest = Sha256::digest(left);
+    let right_digest = Sha256::digest(right);
+    let mut diff = 0u8;
+    for (a, b) in left_digest.iter().zip(right_digest.iter()) {
+        diff |= a ^ b;
     }
-    left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    diff == 0 && left.len() == right.len()
 }
 
 #[cfg(test)]
