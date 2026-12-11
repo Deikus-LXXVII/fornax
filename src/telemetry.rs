@@ -31,7 +31,7 @@ static NAN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static FAILED_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__FORNAX_FAILED__(?::([A-Za-z0-9_-]+))?:(\d+)").expect("failed marker"));
 static LOADER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    ci(r"(?:^|[\s\[\]:|-])(?:(?:loading\s+(?:weights|checkpoint|shards|model)|downloading|fetching|generating|resolving|uploading|saving\s+checkpoint|tokenizing)\b|map:)")
+    ci(r"^\s*(?:(?:\[[^\]]+\]|\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}[^\s]*|(?:info|warn|warning|debug|error))[\s:\|-]+)*(?:(?:loading\s+(?:weights|checkpoint|shards|model)|downloading|fetching|generating|resolving|uploading|saving\s+checkpoint|tokenizing)\b|map:)")
 });
 static NONFINITE_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-?(?:NaN|Infinity)").expect("nonfinite regex"));
@@ -647,6 +647,11 @@ mod tests {
 
         let prefixed = lines(&["INFO Loading weights: 100%|██████████| 291/291"]);
         assert_eq!(parse_training_progress(&[], &prefixed, "", "").progress_pct, None);
+
+        let step_with_word = lines(&["step 12/100 loss=0.4 fetching"]);
+        let parsed_step = parse_training_progress(&[], &step_with_word, "", "");
+        assert_eq!(parsed_step.step, Some(12));
+        assert_eq!(parsed_step.loss, Some(0.4));
 
         let genuine = lines(&["Epoch 1: 37%|███▋      | 37/100"]);
         assert_eq!(parse_training_progress(&[], &genuine, "", "").progress_pct, Some(37.0));

@@ -183,7 +183,7 @@ fn invalid_confirm_token(token: &str, failure: &ConfirmationFailure) -> Capabili
         ),
         ConfirmationFailure::Mismatch => (
             "confirm_token does not match this request",
-            "Repeat the exact same session, tiers, high_mem, and async_wait that produced the token, or request a new token.",
+            "Repeat the exact same session, tiers, high_mem, async_wait, max_wait_sec, and poll_interval_sec that produced the token, or request a new token.",
         ),
     };
     CapabilityValidationError::new(
@@ -191,7 +191,7 @@ fn invalid_confirm_token(token: &str, failure: &ConfirmationFailure) -> Capabili
         message,
         "confirm_token",
         json!(token),
-        json!("single-use token from the first fornax_wait_gpu call with identical session, tiers, high_mem, async_wait (valid 10 minutes)"),
+        json!("single-use token from the first fornax_wait_gpu call with identical session, tiers, high_mem, async_wait, max_wait_sec, poll_interval_sec (valid 10 minutes)"),
         hint,
     )
 }
