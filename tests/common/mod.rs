@@ -187,6 +187,9 @@ impl Colab for FakeColab {
                 return Ok(CommandResult { returncode: 0, stdout: format!("__FORNAX_PROBE__{payload}"), stderr: String::new() });
             }
             state.launch_scripts.push(code.to_string());
+            if state.exec_ok && code.contains("fornax_relay_installed") {
+                return Ok(CommandResult { returncode: 0, stdout: "fornax_relay_installed\n".to_string(), stderr: String::new() });
+            }
             if !state.exec_ok {
                 return Ok(CommandResult { returncode: 1, stdout: String::new(), stderr: "exec failed".to_string() });
             }

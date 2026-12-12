@@ -19,6 +19,7 @@ fn main() {
                 1
             }
         },
+        "fornax-relay" => fornax::relay_server::run_from_env(),
         _ => fornax::cli::run(std::env::args().skip(1).collect()),
     };
     std::process::exit(code);

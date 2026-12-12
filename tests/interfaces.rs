@@ -493,7 +493,9 @@ fn tools_list_is_static_and_spawns_nothing() {
     assert_eq!(init["result"]["serverInfo"]["name"], "fornax");
     assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let listed = handle_request(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}), &backend).unwrap();
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    assert!(tools.iter().any(|tool| tool["name"] == "fornax_relay"));
     assert!(!cfg.data_dir.exists(), "tools/list must not open the database or spawn colab");
     assert_eq!(handle_request(&json!([]), &backend).unwrap()["error"]["code"], -32600);
     assert!(handle_request(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &backend).is_none());

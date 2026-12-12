@@ -5,8 +5,11 @@ use crate::daemon::run_daemon;
 use crate::engine::{Engine, LaunchArgs};
 use crate::errors::ToolError;
 use crate::ipc;
-use crate::mcp::run_stdio;
+use crate::mcp::{run_stdio, wire_to_outcome};
 use crate::overview::{compact_overview, full_overview, render_prometheus_metrics};
+use crate::relay_client::run_action;
+use crate::relay_helper::{HELPER_FILE_NAME, TRANSFER_HELPER_PY};
+use crate::relay_server::run_from_env as run_relay_server;
 use crate::runtime::build_engine;
 use crate::tools::run_sync_wait;
 use crate::updater;
@@ -34,6 +37,12 @@ Commands:
   update [--check] [--yes]        check or apply a GitHub Release update
   doctor                          check colab CLI readiness
   setup-mcp [--client generic|claude|codex] [--json]
+  relay serve                     run the VPS transfer relay (same as fornax-relay)
+  relay health|status|cleanup|revoke [--job-id ID]
+  relay stage --job-id ID [--drive-source P]... [--shared-source P]... [--ttl SEC] [--session NAME] [--print-token]
+  relay upload --job-id ID --local PATH [--remote REL]...
+  relay sync-drive --job-id ID --drive-dest PATH [--cleanup]
+  relay helper [--session NAME] [--out FILE]
   --version
 ";
 
@@ -52,6 +61,15 @@ impl Args {
             .position(|item| names.contains(&item.as_str()))
             .and_then(|index| self.items.get(index + 1))
             .cloned()
+    }
+
+    fn values(&self, names: &[&str]) -> Vec<String> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| names.contains(&item.as_str()))
+            .filter_map(|(index, _)| self.items.get(index + 1).cloned())
+            .collect()
     }
 
     fn number(&self, names: &[&str], default: i64) -> Result<i64, String> {
@@ -149,23 +167,7 @@ fn execute(command: &str, args: &Args, cfg: &Config) -> Result<i32, i32> {
             Ok(0)
         }
         "wait" => wait_command(args, cfg),
-        "launch" => {
-            let engine = engine(cfg)?;
-            let launch = LaunchArgs {
-                session: args.required(&["-s", "--session"]).map_err(|m| usage_error(&m))?,
-                name: args.required(&["--name"]).map_err(|m| usage_error(&m))?,
-                command: args.required(&["--command"]).map_err(|m| usage_error(&m))?,
-                progress_path: args.value(&["--progress-path"]).unwrap_or_default(),
-                log_path: args.value(&["--log-path"]).unwrap_or_default(),
-                proc_pattern: args.value(&["--proc-pattern"]).unwrap_or_default(),
-                auto_stop: args.has("--auto-stop"),
-                disable_idle_watchdog: args.has("--disable-idle-watchdog"),
-                preflight: None,
-            };
-            let launched = engine.launch_job(launch).map_err(fail_tool)?;
-            print_json(&launched);
-            Ok(0)
-        }
+        "launch" => launch_command(args, cfg),
         "status" => status_command(args, cfg),
         "capacity" => {
             let engine = engine(cfg)?;
@@ -181,6 +183,7 @@ fn execute(command: &str, args: &Args, cfg: &Config) -> Result<i32, i32> {
             let engine = engine(cfg)?;
             let session = args.required(&["-s", "--session"]).map_err(|m| usage_error(&m))?;
             let outcome = engine.stop_session(&session, now_ts()).map_err(fail_tool)?;
+            ipc::wake_daemon(&cfg.socket_path());
             print_json(&outcome.to_json());
             Ok(if outcome.ok { 0 } else { 1 })
         }
@@ -232,6 +235,7 @@ fn execute(command: &str, args: &Args, cfg: &Config) -> Result<i32, i32> {
             }));
             Ok(0)
         }
+        "relay" => relay_command(args, cfg),
         "setup-mcp" => {
             let command_path = which("fornax-mcp")
                 .map(|path| json!({"command": path.display().to_string(), "args": []}))
@@ -286,8 +290,12 @@ fn wait_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         return Ok(0);
     }
     let result = run_sync_wait(&engine, &clean_session, &ordered, high_mem, max_wait, interval).map_err(fail_tool)?;
+    let allocated = result["allocated"] == json!(true);
+    if allocated {
+        ipc::wake_daemon(&cfg.socket_path());
+    }
     print_json(&result);
-    Ok(if result["allocated"] == json!(true) { 0 } else { 1 })
+    Ok(if allocated { 0 } else { 1 })
 }
 
 fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
@@ -300,6 +308,7 @@ fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         if let Some(extension) = args.value(&["--extend-auto-stop"]) {
             let seconds: i64 = extension.parse().map_err(|_| usage_error("--extend-auto-stop must be an integer"))?;
             engine.extend_auto_stop(&job_id, seconds, now).map_err(fail_tool)?;
+            ipc::wake_daemon(&cfg.socket_path());
         }
         let job = engine.store.get_job(&job_id).map_err(|error| fail_tool(error.into()))?;
         print_json(&job.map_or(Value::Null, |job| job.to_json(now)));
@@ -311,4 +320,149 @@ fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         print_json(&full_overview(&engine, now).map_err(|error| fail_tool(error.into()))?);
     }
     Ok(0)
+}
+
+fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
+    let launch = LaunchArgs {
+        session: args.required(&["-s", "--session"]).map_err(|m| usage_error(&m))?,
+        name: args.required(&["--name"]).map_err(|m| usage_error(&m))?,
+        command: args.required(&["--command"]).map_err(|m| usage_error(&m))?,
+        progress_path: args.value(&["--progress-path"]).unwrap_or_default(),
+        log_path: args.value(&["--log-path"]).unwrap_or_default(),
+        proc_pattern: args.value(&["--proc-pattern"]).unwrap_or_default(),
+        auto_stop: args.has("--auto-stop"),
+        disable_idle_watchdog: args.has("--disable-idle-watchdog"),
+        preflight: None,
+    };
+    let socket = cfg.socket_path();
+    if ipc::daemon_running(&socket) {
+        let body = json!({
+            "name": "fornax_launch_job",
+            "arguments": {
+                "session": launch.session,
+                "name": launch.name,
+                "command": launch.command,
+                "progress_path": launch.progress_path,
+                "log_path": launch.log_path,
+                "proc_pattern": launch.proc_pattern,
+                "auto_stop": launch.auto_stop,
+                "disable_idle_watchdog": launch.disable_idle_watchdog,
+            },
+        })
+        .to_string();
+        match ipc::request(&socket, "POST", "/mcp/call", Some(&body), None) {
+            Ok((200, response)) => {
+                let wire: Value = serde_json::from_str(&response).map_err(|error| {
+                    eprintln!("error: invalid daemon response: {error}");
+                    1
+                })?;
+                print_json(&wire_to_outcome(&wire).map_err(fail_tool)?);
+                return Ok(0);
+            }
+            Ok((status, response)) => {
+                eprintln!("error: daemon returned HTTP {status}: {response}");
+                return Err(1);
+            }
+            Err(ipc::IpcError::Io(message)) => {
+                eprintln!("error: daemon connection failed: {message}");
+                return Err(1);
+            }
+            Err(ipc::IpcError::NotRunning) => {}
+        }
+    }
+    let engine = engine(cfg)?;
+    let launched = engine.launch_job(launch).map_err(fail_tool)?;
+    ipc::wake_daemon(&socket);
+    print_json(&launched);
+    Ok(0)
+}
+
+fn relay_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
+    let Some(subcommand) = args.items.first() else {
+        eprintln!("error: relay needs a subcommand\n\n{USAGE}");
+        return Err(2);
+    };
+    let rest = Args { items: args.items.iter().skip(1).cloned().collect() };
+    let action = match subcommand.as_str() {
+        "serve" => return Ok(run_relay_server()),
+        "health" => "health",
+        "stage" => "stage",
+        "upload" => "upload",
+        "status" => "status",
+        "sync-drive" => "sync_drive",
+        "cleanup" => "cleanup",
+        "revoke" => "revoke",
+        "helper" => "helper",
+        other => {
+            eprintln!("unknown relay subcommand: {other}\n\n{USAGE}");
+            return Err(2);
+        }
+    };
+    if action == "helper" {
+        if let Some(output) = rest.value(&["--out"]) {
+            write_helper_file(&output)?;
+            print_json(&json!({"written": output, "filename": HELPER_FILE_NAME, "bytes": TRANSFER_HELPER_PY.len()}));
+            return Ok(0);
+        }
+    }
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("action".to_string(), json!(action));
+    if let Some(job_id) = rest.value(&["--job-id"]) {
+        arguments.insert("job_id".to_string(), json!(job_id));
+    }
+    if let Some(session) = rest.value(&["-s", "--session"]) {
+        arguments.insert("session".to_string(), json!(session));
+    }
+    let drive_sources = rest.values(&["--drive-source"]);
+    if !drive_sources.is_empty() {
+        arguments.insert("drive_sources".to_string(), json!(drive_sources));
+    }
+    let shared_sources = rest.values(&["--shared-source"]);
+    if !shared_sources.is_empty() {
+        arguments.insert("shared_drive_sources".to_string(), json!(shared_sources));
+    }
+    if rest.value(&["--ttl"]).is_some() {
+        arguments.insert("ttl_sec".to_string(), json!(rest.number(&["--ttl"], 0).map_err(|m| usage_error(&m))?));
+    }
+    if let Some(destination) = rest.value(&["--drive-dest"]) {
+        arguments.insert("drive_dest".to_string(), json!(destination));
+    }
+    if rest.has("--cleanup") {
+        arguments.insert("cleanup".to_string(), json!(true));
+    }
+    if rest.has("--print-token") {
+        arguments.insert("reveal_token".to_string(), json!(true));
+    }
+    let local_paths = rest.values(&["--local"]);
+    if !local_paths.is_empty() {
+        let remote_paths = rest.values(&["--remote"]);
+        let files: Vec<Value> = local_paths
+            .iter()
+            .enumerate()
+            .map(|(index, local)| {
+                let remote = remote_paths.get(index).cloned().unwrap_or_else(|| {
+                    std::path::Path::new(local)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+                json!({"local_path": local, "remote_path": remote})
+            })
+            .collect();
+        arguments.insert("local_files".to_string(), json!(files));
+    }
+    let colab = ColabClient::new(cfg.colab_bin.clone());
+    let result = run_action(cfg, &colab, &arguments).map_err(fail_tool)?;
+    print_json(&result);
+    Ok(0)
+}
+
+fn write_helper_file(output: &str) -> Result<(), i32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(output, TRANSFER_HELPER_PY)
+        .and_then(|()| std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)))
+        .map_err(|error| {
+            eprintln!("error: cannot write {output}: {error}");
+            1
+        })
 }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Fornax Relay for Colab data transfer
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/fornax/relay.env
+Environment=FORNAX_RELAY_WORKER_HOST=127.0.0.1
+Environment=FORNAX_RELAY_WORKER_PORT=8768
+Environment=FORNAX_RELAY_ADMIN_HOST=127.0.0.1
+Environment=FORNAX_RELAY_ADMIN_PORT=8769
+ExecStart=%h/.local/bin/fornax-relay
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

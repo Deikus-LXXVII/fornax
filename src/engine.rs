@@ -21,10 +21,11 @@ use crate::watchdog::{
     detect_divergence, is_low_load, push_loss_point, VmKind, IDLE_STARTUP_GRACE_SEC, IDLE_WINDOW_SEC,
 };
 use crate::webhook::Notifier;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const USAGE_INTERVAL_SEC: f64 = 120.0;
@@ -37,6 +38,36 @@ pub const EXTEND_MAX_SEC: i64 = 1800;
 pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
 pub const WARNING_LEAD_SEC: f64 = 300.0;
 const WARNING_RETRY_COOLDOWN_SEC: f64 = 30.0;
+
+const INSIDE_VM_TRANSFER_WARNING: &str = "Running apt-get/rclone inside a Colab GPU VM can trigger server-side container termination; use fornax_relay with pure-Python HTTPS transfer instead.";
+
+static INSIDE_VM_TRANSFER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:apt-get\s+[^\n]*\brclone\b|\brclone\s+(?:copy|sync|move|ls|lsd))")
+        .expect("transfer warning pattern compiles")
+});
+
+pub fn warns_about_inside_vm_transfer(command: &str) -> bool {
+    INSIDE_VM_TRANSFER_RE.is_match(command)
+}
+
+pub fn probe_failure_summary(
+    session: &str,
+    outcome: &Result<crate::colab::CommandResult, CapabilityValidationError>,
+) -> Option<String> {
+    let reason = match outcome {
+        Err(error) => format!("exec rejected: {}", truncate_chars(&scrub_colab_output(&error.message), 160)),
+        Ok(result) if !result.ok() => format!(
+            "exit_code={} detail={}",
+            result.returncode,
+            truncate_chars(&scrub_colab_output(&result.combined()).replace('\n', " | "), 200)
+        ),
+        Ok(result) if parse_vm_probe_output(&result.stdout).is_none() => {
+            format!("unparseable probe output ({} bytes)", result.stdout.len())
+        }
+        Ok(_) => return None,
+    };
+    Some(format!("fornax probe failed session={session} {reason}"))
+}
 
 pub const POLL_RUNNING_SEC: u64 = 5;
 pub const POLL_PENDING_SEC: u64 = 15;
@@ -86,6 +117,7 @@ struct PollState {
     last_usage_ts: f64,
     last_probe: HashMap<String, f64>,
     last_warning_attempt: HashMap<String, f64>,
+    last_probe_failure: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +176,15 @@ fn session_not_found(requested: &str, active: Vec<String>) -> CapabilityValidati
         json!(active),
         hint,
     )
+}
+
+pub fn verify_active_session_on(colab: &dyn Colab, session: &str) -> ToolResult<String> {
+    let clean_session = validate_existing_session_arg(session)?;
+    let listed = colab.list_sessions();
+    if listed.ok && listed.find_active(&clean_session).is_none() {
+        return Err(session_not_found(&clean_session, listed.active_names()).into());
+    }
+    Ok(clean_session)
 }
 
 fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Result<(), CapabilityValidationError> {
@@ -283,13 +324,20 @@ impl Engine {
                     })
                     .collect();
                 let script = build_vm_probe_script(&specs);
-                let Ok(result) = self.colab.exec_python(&session.name, &script, 40) else {
-                    continue;
-                };
-                if result.ok() {
-                    if let Some(parsed) = parse_vm_probe_output(&result.stdout) {
-                        state.last_probe.insert(session.name.clone(), now);
-                        probes.insert(session.name.clone(), parsed);
+                let outcome = self.colab.exec_python(&session.name, &script, 40);
+                match probe_failure_summary(&session.name, &outcome) {
+                    Some(summary) => {
+                        if state.last_probe_failure.get(&session.name) != Some(&summary) {
+                            eprintln!("{summary}");
+                            state.last_probe_failure.insert(session.name.clone(), summary);
+                        }
+                    }
+                    None => {
+                        state.last_probe_failure.remove(&session.name);
+                        if let Some(parsed) = outcome.ok().and_then(|result| parse_vm_probe_output(&result.stdout)) {
+                            state.last_probe.insert(session.name.clone(), now);
+                            probes.insert(session.name.clone(), parsed);
+                        }
                     }
                 }
             }
@@ -352,6 +400,14 @@ impl Engine {
         vm_probe: Option<&VmProbe>,
         now: f64,
     ) -> ToolResult<usize> {
+        if let Some(found) = &transition {
+            let label = match found {
+                Transition::Completed => "completed",
+                Transition::Failed => "failed",
+                Transition::SessionLost => "session_lost",
+            };
+            eprintln!("fornax job {} session={} transition={label}", job.job_id, job.session_name);
+        }
         match transition {
             Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
             Some(Transition::Failed) => self.handle_finished(job, "job_failed", now),
@@ -634,12 +690,7 @@ impl Engine {
     }
 
     pub fn verify_active_session(&self, session: &str) -> ToolResult<String> {
-        let clean_session = validate_existing_session_arg(session)?;
-        let listed = self.colab.list_sessions();
-        if listed.ok && listed.find_active(&clean_session).is_none() {
-            return Err(session_not_found(&clean_session, listed.active_names()).into());
-        }
-        Ok(clean_session)
+        verify_active_session_on(self.colab.as_ref(), session)
     }
 
     pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
@@ -703,11 +754,15 @@ impl Engine {
             now_ts(),
         )?;
         self.waker.wake();
-        Ok(json!({
+        let mut response = json!({
             "launched": true,
             "job": job.to_json(now_ts()),
             "output": truncate_chars(&result.stdout, 300),
-        }))
+        });
+        if warns_about_inside_vm_transfer(&job.command) {
+            response["warnings"] = json!([INSIDE_VM_TRANSFER_WARNING]);
+        }
+        Ok(response)
     }
 
     pub fn extend_auto_stop(&self, job_id: &str, seconds: i64, now: f64) -> ToolResult<Job> {

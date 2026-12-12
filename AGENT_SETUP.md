@@ -23,7 +23,7 @@ Verify the stdio handshake:
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | fornax-mcp
 ```
 
-Expected: 9 tools (`fornax_capabilities`, `fornax_overview`, `fornax_usage`, `fornax_sessions`, `fornax_wait_gpu`, `fornax_launch_job`, `fornax_job_status`, `fornax_stop_session`, `fornax_capacity`).
+Expected: 10 tools (`fornax_capabilities`, `fornax_overview`, `fornax_usage`, `fornax_sessions`, `fornax_wait_gpu`, `fornax_launch_job`, `fornax_job_status`, `fornax_stop_session`, `fornax_capacity`, `fornax_relay`).
 
 ## 3. Recommended agent workflow
 
@@ -37,3 +37,9 @@ Expected: 9 tools (`fornax_capabilities`, `fornax_overview`, `fornax_usage`, `fo
 5. Watch `fornax_overview` (compact) and `fornax_job_status`. Act on `efficiency_hint` early (pack the micro-batch, disable `gradient_checkpointing`, add DataLoader workers) and on `diagnosis` after a crash.
 6. After a finish or failure the VM stops 2 to 7 minutes later. Use `extend_auto_stop_sec` (60 to 1800, always relative to now) on `fornax_job_status` if you need more time. There is no cancel.
 7. Call `fornax_stop_session` to stop a VM immediately.
+8. Never run `apt-get` or `rclone` inside a Colab VM; `fornax_launch_job` returns a `warnings` entry when a command does. Move data with `fornax_relay` instead:
+   - `stage` with `job_id`, `drive_sources`, optional `shared_drive_sources`, and `session`. The relay pulls the Drive data, and the tool places `/content/fornax_transfer.py` and a private token file in the VM. The token never appears in the tool result.
+   - `upload` small code and config files from the local machine with `local_files`.
+   - In the job command run `python3 /content/fornax_transfer.py pull /content/data` before training and `python3 /content/fornax_transfer.py push /content/out` after it.
+   - `sync_drive` with `drive_dest` copies results to Drive and verifies them. Add `cleanup: true` to delete the job after a verified sync.
+   - Set `FORNAX_RELAY_ADMIN_URL`, `FORNAX_RELAY_PUBLIC_URL`, and `FORNAX_RELAY_ADMIN_TOKEN` (or Keychain service `fornax-relay-admin`) where the daemon runs. Run `fornax relay health` to check the connection.

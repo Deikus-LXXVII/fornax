@@ -14,7 +14,7 @@ mkdir -p "$BIN_DIR"
 (cd "$SCRIPT_DIR" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" cargo build --release --locked)
 
 install -m 755 "$SCRIPT_DIR/target/release/fornax" "$BIN_DIR/fornax"
-for alias in fornax-mcp fornax-daemon; do
+for alias in fornax-mcp fornax-daemon fornax-relay; do
   ln -sf "$BIN_DIR/fornax" "$BIN_DIR/$alias"
 done
 

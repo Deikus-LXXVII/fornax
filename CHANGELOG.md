@@ -1,3 +1,17 @@
+## Unreleased
+
+### Relay
+
+- New `fornax-relay` binary alias, `fornax relay` CLI, and `fornax_relay` MCP tool (ten tools in total). The relay has a worker listener for Colab VMs and a separate admin listener, streams files in 64 KiB blocks, supports `Range` resume, and stores only SHA-256 hashes of job tokens.
+- `fornax_transfer.py`, a standard-library Python helper, pulls staging and shared files and pushes results with retries and SHA-256 verification.
+- `frx_` relay tokens are scrubbed from stored and returned text.
+
+### Fixes
+
+- `fornax launch`, `fornax wait`, `fornax stop`, and `fornax status --extend-auto-stop` now wake an idle `fornax-daemon`, so new sessions are probed immediately instead of after the 300 s idle sleep. With the daemon running, `fornax launch` goes through `daemon.sock`.
+- The daemon logs failed VM probes and `completed`, `failed`, and `session_lost` transitions to its stderr log.
+- `fornax_launch_job` warns, without blocking, when a command runs `apt-get ... rclone` or `rclone copy|sync|move|ls|lsd` inside the VM.
+
 ## 1.0.0
 
 Fornax is now a single pure-Rust binary. The Python package is gone; the SQLite database, HTTP routes, and MCP tool names are compatible with 0.2.1.

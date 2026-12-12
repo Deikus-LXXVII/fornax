@@ -16,13 +16,14 @@ cd fornax
 ./install.sh
 ```
 
-`install.sh` builds with `cargo build --release`, installs `~/.local/bin/fornax`, and symlinks `fornax-mcp` and `fornax-daemon` to it. The binary behaves according to the name it is invoked by:
+`install.sh` builds with `cargo build --release`, installs `~/.local/bin/fornax`, and symlinks `fornax-mcp`, `fornax-daemon`, and `fornax-relay` to it. The binary behaves according to the name it is invoked by:
 
 | Name | Role |
 | --- | --- |
-| `fornax` | CLI: `capabilities`, `overview`, `usage`, `sessions`, `wait`, `launch`, `status`, `capacity`, `stop`, `serve`, `mcp`, `update`, `doctor`, `setup-mcp`, `--version` |
+| `fornax` | CLI: `capabilities`, `overview`, `usage`, `sessions`, `wait`, `launch`, `status`, `capacity`, `stop`, `serve`, `mcp`, `relay`, `update`, `doctor`, `setup-mcp`, `--version` |
 | `fornax-mcp` | stdio MCP server (thin client of the daemon) |
 | `fornax-daemon` | background poller plus HTTP/SSE/Prometheus server and Unix socket |
+| `fornax-relay` | VPS transfer relay: worker listener for Colab VMs, admin listener for the agent host |
 
 Prebuilt `macos-aarch64` and `linux-x86_64` binaries are attached to each GitHub Release. `fornax update --yes` verifies the SHA-256 digest before replacing the binary.
 
@@ -35,7 +36,8 @@ Prebuilt `macos-aarch64` and `linux-x86_64` binaries are attached to each GitHub
 - **Watchdogs.** Idle detection, divergence detection (NaN, loss spike, plateau), and an advisory GPU efficiency advisor (`low_gpu_utilization`, `low_vram_underuse`, with `efficiency_hint` and concrete tuning steps). Only idle detection can stop a VM, and only for `auto_stop` jobs.
 - **Crash diagnosis and archive.** Failed jobs get a `diagnosis` (`cuda_oom`, `host_ram_oom`, `nan_gradient`, `missing_module`, `drive_mount_lost`, `disk_full`, `timeout`, `syntax_error`). Every finished job appends one scrubbed line to `$FORNAX_DATA_DIR/experiments/YYYY-MM.jsonl`.
 - **Token scrubbing.** All `colab` output is redacted before it is stored, logged, or returned.
-- **Compact MCP.** Nine tools, a static `tools/list`, and a default `fornax_overview` under 1.5 KB.
+- **VPS transfer relay.** `fornax_relay` stages Drive data on a VPS and lets a Colab VM pull and push over plain HTTPS with a stdlib-only Python helper, so no `rclone` or `apt-get` runs inside the GPU VM. Job tokens are scoped, expiring, and never enter the agent transcript. See [Relay](#relay).
+- **Compact MCP.** Ten tools, a static `tools/list`, and a default `fornax_overview` under 1.5 KB.
 
 ## Usage
 
@@ -80,6 +82,46 @@ scrape_configs:
 ```
 
 Import [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json).
+
+## Relay
+
+Running `apt-get` or `rclone` inside a Colab GPU VM can trigger server-side container termination. `fornax-relay` moves that work to a host you control. The relay pulls Drive data with `rclone`, then the VM pulls it over HTTPS with `fornax_transfer.py` (Python standard library only) and pushes results back. The relay copies results to Drive and verifies them.
+
+Two listeners keep the admin API off the public proxy.
+
+| Listener | Default | Routes | Auth |
+| --- | --- | --- | --- |
+| Worker | `127.0.0.1:8768` | `GET /health`, `GET /v1/jobs/{job}/manifest`, `GET /v1/jobs/{job}/staging/{path}`, `GET /v1/jobs/{job}/shared/{path}`, `PUT /v1/jobs/{job}/results/{path}` | Job token `frx_...` (SHA-256 stored, scoped to one job, expiring, revocable) |
+| Admin | `127.0.0.1:8769` | `GET /admin/health`, `POST /admin/jobs/{job}/stage`, `PUT /admin/jobs/{job}/staging/{path}`, `GET /admin/jobs/{job}/status`, `POST /admin/jobs/{job}/sync-drive`, `POST /admin/jobs/{job}/revoke`, `DELETE /admin/jobs/{job}` | `FORNAX_RELAY_ADMIN_TOKEN`; the relay refuses to bind a non-loopback admin host without one |
+
+Put only the worker listener behind your HTTPS reverse proxy. Bind the admin listener to loopback or a Tailscale address (`FORNAX_RELAY_ADMIN_HOST=127.0.0.1,<tailscale-ip>`).
+
+Downloads and uploads stream in 64 KiB blocks and are never buffered in memory. Downloads support `Range` resume and send `X-Content-SHA256`. Uploads enforce `Content-Length`, `FORNAX_RELAY_MAX_FILE_BYTES`, free disk space, and the `X-Content-SHA256` header. Path components that are empty, `.`, `..`, absolute, or symlinks are rejected.
+
+| Variable | Side | Purpose |
+| --- | --- | --- |
+| `FORNAX_RELAY_DATA_DIR` | relay | State and files (default `$FORNAX_DATA_DIR/relay`); holds `relay.sqlite`, `jobs/`, `shared/` |
+| `FORNAX_RELAY_WORKER_HOST`, `FORNAX_RELAY_WORKER_PORT` | relay | Worker listener (default `127.0.0.1:8768`) |
+| `FORNAX_RELAY_ADMIN_HOST`, `FORNAX_RELAY_ADMIN_PORT` | relay | Admin listener, comma-separated hosts allowed (default `127.0.0.1:8769`) |
+| `FORNAX_RELAY_ADMIN_TOKEN` | relay, agent host | Admin bearer token; the agent host falls back to Keychain service `fornax-relay-admin` |
+| `FORNAX_RELAY_RCLONE_REMOTE` | relay | Prefix for Drive paths, for example `mydrive:` |
+| `FORNAX_RELAY_RCLONE_BIN`, `FORNAX_RELAY_RCLONE_CONFIG` | relay | `rclone` binary and optional config file |
+| `FORNAX_RELAY_MAX_FILE_BYTES` | relay | Largest accepted upload (default 25 GiB) |
+| `FORNAX_RELAY_MIN_FREE_GB` | relay | Free disk reserve; uploads fail with `507` below it (default 20) |
+| `FORNAX_RELAY_RETENTION_SEC` | relay | Grace period after token expiry before the sweeper deletes a job (default 86400) |
+| `FORNAX_RELAY_ADMIN_URL` | agent host | Admin URL; plain `http://` is allowed only for loopback and `100.64.0.0/10` |
+| `FORNAX_RELAY_PUBLIC_URL` | agent host | Worker URL the VM can reach, normally `https://...` |
+
+Install the relay unit from [deploy/fornax-relay.service](deploy/fornax-relay.service), then use the `fornax_relay` MCP tool or the CLI:
+
+```bash
+fornax relay stage --job-id run1 --drive-source Colab-Jobs/proj/run1/staging --session train-qwen
+fornax relay upload --job-id run1 --local train.py --remote code/train.py
+fornax launch -s train-qwen --name run1 --command "python3 /content/fornax_transfer.py pull /content/data && python train.py"
+fornax relay sync-drive --job-id run1 --drive-dest Colab-Jobs/proj/run1/results --cleanup
+```
+
+With `--session`, `stage` writes `/content/fornax_transfer.py` and a private `/dev/shm/.fornax_relay.json` into the VM and never prints the token. Without a session the token stays withheld unless you pass `--print-token` in a local terminal. In the VM, `python3 /content/fornax_transfer.py pull <dir>` writes staging files to `<dir>` and shared files to `<dir>/shared`; `push <dir>` uploads to the job results area. Shared Drive sources are cached once under `shared/` and granted read-only per job by prefix. A shared source is copied as a directory tree.
 
 ## Agent integration (MCP)
 

@@ -142,7 +142,7 @@ fn extend_tool_validates_range_and_requires_a_pending_stop() {
 fn there_is_no_way_to_cancel_an_auto_stop() {
     let rendered = serde_json::to_string(&*TOOLS).unwrap();
     assert!(!rendered.contains("cancel_auto_stop"));
-    assert_eq!(TOOLS.len(), 9);
+    assert_eq!(TOOLS.len(), 10);
     for tool in TOOLS.iter() {
         assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false), "{}", tool["name"]);
     }

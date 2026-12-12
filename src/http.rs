@@ -116,12 +116,22 @@ pub fn read_request<R: Read>(reader: &mut R) -> Result<Request, String> {
 
 pub fn status_text(code: u16) -> &'static str {
     match code {
+        100 => "Continue",
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Status",
     }
 }

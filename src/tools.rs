@@ -3,6 +3,7 @@ use crate::errors::CapabilityValidationError;
 use crate::engine::{Engine, LaunchArgs};
 use crate::errors::{ToolError, ToolResult};
 use crate::overview::{compact_overview, full_overview};
+use crate::relay_client::{run_action, RELAY_ACTIONS};
 use crate::preflight::{
     checklist, request_hash, spec_entries, underuse_warnings, validate_preflight,
 };
@@ -120,6 +121,30 @@ fn build_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {"session": {"type": "string", "minLength": 1}},
                 "required": ["session"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_relay",
+            "description": "Move data between Google Drive, the VPS relay, and a Colab VM over pure-Python HTTPS so no rclone or apt-get runs inside the VM. Actions: health; stage (relay pulls drive_sources/shared_drive_sources from Drive, mints a job-scoped token; with session it installs /content/fornax_transfer.py and a private /dev/shm/.fornax_relay.json in the VM and never returns the token); upload (local_files to relay staging); status; sync_drive (relay copies results to drive_dest and verifies; cleanup=true then deletes the job); cleanup; revoke; helper. In the VM run `python3 /content/fornax_transfer.py pull /content/data` and `push /content/out`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": RELAY_ACTIONS},
+                    "job_id": {"type": "string", "description": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+                    "drive_sources": {"type": "array", "items": {"type": "string"}, "description": "Drive paths relative to the relay rclone remote, copied into the job staging area"},
+                    "shared_drive_sources": {"type": "array", "items": {"type": "string"}, "description": "Drive directories copied into the shared cache and granted read-only to this job"},
+                    "local_files": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Small code/config files to place in relay staging: [{local_path, remote_path}]",
+                    },
+                    "drive_dest": {"type": "string", "description": "Drive destination path for sync_drive"},
+                    "cleanup": {"type": "boolean", "default": false, "description": "sync_drive only: delete the job after a verified sync"},
+                    "ttl_sec": {"type": "integer", "minimum": 300, "maximum": 86400, "description": "Token lifetime for stage (default 43200)"},
+                    "session": {"type": "string", "description": "Active Colab session that should receive the helper and token (stage) or helper only (helper)"},
+                },
+                "required": ["action"],
                 "additionalProperties": false,
             },
         }),
@@ -360,6 +385,7 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
             }
         }
         "fornax_stop_session" => Ok(engine.stop_session(arg_str(&args, "session"), now)?.to_json()),
+        "fornax_relay" => run_action(&engine.cfg, engine.colab.as_ref(), &args),
         "fornax_capacity" => {
             let hours = arg_i64(&args, "hours").unwrap_or(168);
             Ok(engine.store.capacity_summary(hours, now)?)

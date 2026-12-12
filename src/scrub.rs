@@ -7,7 +7,7 @@ struct ScrubRule {
 }
 
 static SCRUB_RULES: LazyLock<Vec<ScrubRule>> = LazyLock::new(|| {
-    let rules: [(&str, &'static str); 7] = [
+    let rules: [(&str, &'static str); 8] = [
         (
             r#"(?i)(X-Colab-Runtime-Proxy-Token[ \t]*:[ \t]*)([^\s"',;]+)"#,
             "${1}[REDACTED]",
@@ -27,6 +27,7 @@ static SCRUB_RULES: LazyLock<Vec<ScrubRule>> = LazyLock::new(|| {
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
             "[REDACTED:GITHUB_TOKEN]",
         ),
+        (r"\bfrx_[A-Za-z0-9_-]{16,}\b", "[REDACTED:FORNAX_RELAY_TOKEN]"),
     ];
     rules
         .iter()
@@ -80,6 +81,17 @@ mod tests {
             assert!(!clean.contains(leak), "{leak} leaked in {clean}");
         }
         assert!(clean.contains("[REDACTED"));
+    }
+
+    #[test]
+    fn scrubs_relay_job_tokens_everywhere() {
+        let token = format!("frx_{}", "0123456789abcdef".repeat(3));
+        let dirty = format!("job token {token} and header Authorization: Bearer {token}, json {{\"job\": \"{token}\"}}");
+        let clean = scrub_colab_output(&dirty);
+        assert!(!clean.contains(&token), "{clean}");
+        assert!(!clean.contains("0123456789abcdef"));
+        assert!(clean.contains("[REDACTED"));
+        assert_eq!(scrub_secrets("frx_short"), "frx_short");
     }
 
     #[test]

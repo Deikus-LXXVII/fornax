@@ -275,7 +275,7 @@ fn unix_health_exposes_poller_and_mcp_routes() {
     assert!(serde_json::from_str::<Value>(&body).unwrap().get("poller").is_some());
     let (status, body) = fornax::ipc::request(&path, "GET", "/mcp/tools", None, Some(Duration::from_secs(5))).unwrap();
     assert_eq!(status, 200);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap().as_array().unwrap().len(), 9);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap().as_array().unwrap().len(), 10);
     assert!(fornax::ipc::wake_daemon(&path));
     server.stop();
 }
