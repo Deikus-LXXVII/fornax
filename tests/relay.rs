@@ -30,10 +30,18 @@ case "$cmd" in
     if [ -d "$source_path" ]; then cp -R "$source_path"/. "$destination_path"/; else cp "$source_path" "$destination_path"/; fi
     ;;
   check)
-    [ -e "$here/check-fails" ] && exit 1
+    [ -e "$here/check-fails" ] && { echo "ERROR : remote unreachable" >&2; exit 1; }
     size_only=0
     for argument in "${args[@]}"; do [ "$argument" = "--size-only" ] && size_only=1; done
-    if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable" ]; then exit 1; fi
+    if [ "$size_only" = 0 ] && [ -e "$here/hash-mismatch-same-size" ]; then
+      echo "ERROR : model/a.bin: md5 differ" >&2
+      echo "NOTICE: 1 differences found" >&2
+      exit 1
+    fi
+    if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable" ]; then
+      echo "NOTICE: No common hash found - not using a hash for checks" >&2
+      exit 1
+    fi
     diff -rq "$source_path" "$destination_path" >/dev/null
     ;;
   *) exit 2 ;;
@@ -443,6 +451,11 @@ fn results_upload_streams_to_disk_and_verifies_sha256() {
     malformed.push(("X-Content-SHA256", "nothex".to_string()));
     assert_eq!(http(relay.worker, "PUT", "/v1/jobs/j-up/results/x.bin", &malformed, b"abc").status, 400);
 
+    let missing_sha = http(relay.worker, "PUT", "/v1/jobs/j-up/results/no-sha.bin", &bearer(&token), b"abcd");
+    assert_eq!(missing_sha.status, 400);
+    assert!(missing_sha.text().contains("X-Content-SHA256"));
+    assert!(!relay.job_dir("j-up").join("results/no-sha.bin").exists());
+
     let status = http(relay.admin, "GET", "/admin/jobs/j-up/status", &admin_headers(), b"").json();
     assert_eq!(status["results"].as_array().unwrap().len(), 1);
     assert_eq!(status["total_results_bytes"], json!(body.len()));
@@ -464,11 +477,14 @@ fn results_upload_streams_to_disk_and_verifies_sha256() {
     assert_eq!(read_reply(&mut chunked).status, 411);
 
     let mut truncated = TcpStream::connect(relay.worker).unwrap();
+    let expected_full = digest(&vec![b'x'; 1000]);
     truncated
-        .write_all(format!("PUT /v1/jobs/j-up/results/cut.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 1000\r\n\r\n{}", "x".repeat(100)).as_bytes())
+        .write_all(format!("PUT /v1/jobs/j-up/results/cut.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 1000\r\nX-Content-SHA256: {expected_full}\r\n\r\n{}", "x".repeat(100)).as_bytes())
         .unwrap();
     truncated.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(read_reply(&mut truncated).status, 400);
+    let truncated_reply = read_reply(&mut truncated);
+    assert_eq!(truncated_reply.status, 400);
+    assert!(truncated_reply.text().contains("upload interrupted"));
     assert!(!relay.job_dir("j-up").join("results/cut.bin").exists());
     assert!(leftover_parts(&relay.job_dir("j-up")).is_empty(), "temp file removed after interrupted upload");
 
@@ -496,6 +512,7 @@ fn upload_limits_return_413_and_507() {
     assert!(!starved.job_dir("j").join("results/x.bin").exists());
     let mut admin_put = admin_headers();
     admin_put.push(("Content-Length", "3".to_string()));
+    admin_put.push(("X-Content-SHA256", digest(b"abc")));
     assert_eq!(http(starved.admin, "PUT", "/admin/jobs/j/staging/y.bin", &admin_put, b"abc").status, 507);
     starved.stop();
 }
@@ -547,6 +564,7 @@ fn path_traversal_and_symlink_escapes_are_rejected() {
 
     let mut admin_put = admin_headers();
     admin_put.push(("Content-Length", "1".to_string()));
+    admin_put.push(("X-Content-SHA256", digest(b"x")));
     assert_eq!(http(relay.admin, "PUT", "/admin/jobs/j/staging/dirlink/evil.txt", &admin_put, b"x").status, 403);
     assert_eq!(http(relay.admin, "PUT", "/admin/jobs/j/staging/%2e%2e/evil.txt", &admin_put, b"x").status, 400);
     relay.stop();
@@ -594,6 +612,11 @@ fn admin_staging_upload_status_and_delete() {
     wrong.push(("X-Content-SHA256", digest(b"nope")));
     assert_eq!(http(relay.admin, "PUT", "/admin/jobs/j/staging/code/bad.py", &wrong, b"print('hi')").status, 400);
 
+    let admin_no_sha = http(relay.admin, "PUT", "/admin/jobs/j/staging/code/nosha.py", &admin_headers(), b"print('hi')");
+    assert_eq!(admin_no_sha.status, 400);
+    assert!(admin_no_sha.text().contains("X-Content-SHA256"));
+    assert!(!relay.job_dir("j").join("staging/code/nosha.py").exists());
+
     assert_eq!(http(relay.admin, "DELETE", "/admin/jobs/bad%20id", &admin_headers(), b"").status, 400);
     let deleted = http(relay.admin, "DELETE", "/admin/jobs/j", &admin_headers(), b"");
     assert_eq!(deleted.status, 200);
@@ -632,6 +655,14 @@ fn sync_drive_copies_verifies_and_cleans_up_only_after_verification() {
     assert_eq!(size_only["verification"], "size_only");
     assert_eq!(size_only["verified"], json!(true));
     std::fs::remove_file(relay.dir.path.join("hash-unavailable")).unwrap();
+
+    std::fs::write(relay.dir.path.join("hash-mismatch-same-size"), b"").unwrap();
+    let corrupted = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j", "cleanup": true}).to_string().as_bytes()).json();
+    assert_eq!(corrupted["verification"], "failed");
+    assert_eq!(corrupted["verified"], json!(false));
+    assert_eq!(corrupted["cleaned_up"], json!(false));
+    assert!(relay.job_dir("j").exists(), "same-size checksum mismatch must never fall back to size_only or delete local files");
+    std::fs::remove_file(relay.dir.path.join("hash-mismatch-same-size")).unwrap();
 
     std::fs::write(relay.dir.path.join("check-fails"), b"").unwrap();
     let unverified = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j", "cleanup": true}).to_string().as_bytes()).json();

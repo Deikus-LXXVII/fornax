@@ -874,13 +874,13 @@ fn receive_upload(
         return Err(api_error(413, "file exceeds FORNAX_RELAY_MAX_FILE_BYTES"));
     }
     let expected_hash = match head.header("x-content-sha256") {
-        None => None,
+        None => return Err(api_error(400, "X-Content-SHA256 header is required")),
         Some(raw) => {
             let lowered = raw.trim().to_lowercase();
             if lowered.len() != 64 || !lowered.chars().all(|ch| ch.is_ascii_hexdigit()) {
                 return Err(api_error(400, "X-Content-SHA256 must be 64 hex characters"));
             }
-            Some(lowered)
+            lowered
         }
     };
     ensure_free_space(state, length)?;
@@ -919,10 +919,8 @@ fn receive_upload(
     output.flush().map_err(internal_error)?;
     drop(output);
     let computed: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    if let Some(expected) = expected_hash {
-        if !constant_time_eq(expected.as_bytes(), computed.as_bytes()) {
-            return Err(api_error(400, "sha256 mismatch between X-Content-SHA256 and received bytes"));
-        }
+    if !constant_time_eq(expected_hash.as_bytes(), computed.as_bytes()) {
+        return Err(api_error(400, "sha256 mismatch between X-Content-SHA256 and received bytes"));
     }
     fs::rename(&temporary, &destination).map_err(internal_error)?;
     part.armed = false;
@@ -1126,6 +1124,19 @@ fn rclone_check_args(state: &RelayState, source: &str, destination: &str, size_o
     args
 }
 
+fn rclone_lacks_common_hash(output: &crate::util::RunOutput) -> bool {
+    if output.spawn_failed || output.timed_out {
+        return false;
+    }
+    let text = format!("{}\n{}", output.stderr, output.stdout).to_lowercase();
+    let mismatch_markers = ["differ", "corrupt", "missing", "not in ", "differences found", "checksum mismatch"];
+    if mismatch_markers.iter().any(|marker| text.contains(marker)) {
+        return false;
+    }
+    let no_hash_markers = ["no common hash", "hash not supported", "hashes not supported", "could not check without hash"];
+    no_hash_markers.iter().any(|marker| text.contains(marker))
+}
+
 fn rclone_failure(label: &str, output: &crate::util::RunOutput) -> ApiError {
     let detail = if output.spawn_failed {
         "rclone binary could not be started".to_string()
@@ -1309,9 +1320,12 @@ fn sync_drive(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, A
     if copied.code != Some(0) {
         return Err(rclone_failure("rclone copy to Drive", &copied));
     }
-    let verification = if run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, false)).code == Some(0) {
-        "hash"
-    } else if run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, true)).code == Some(0) {
+    let hash_check = run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, false));
+    let verification = if hash_check.code == Some(0) {
+        if rclone_lacks_common_hash(&hash_check) { "size_only" } else { "hash" }
+    } else if rclone_lacks_common_hash(&hash_check)
+        && run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, true)).code == Some(0)
+    {
         "size_only"
     } else {
         "failed"
