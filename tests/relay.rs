@@ -38,6 +38,13 @@ case "$cmd" in
       echo "NOTICE: 1 differences found" >&2
       exit 1
     fi
+    if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable-exit0" ]; then
+      echo "NOTICE: Encrypted drive: No common hash found - not using a hash for checks" >&2
+      echo "NOTICE: Encrypted drive: 0 differences found" >&2
+      echo "NOTICE: Encrypted drive: 2 hashes could not be checked" >&2
+      echo "NOTICE: Encrypted drive: 2 matching files" >&2
+      exit 0
+    fi
     if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable" ]; then
       echo "NOTICE: No common hash found - not using a hash for checks" >&2
       exit 1
@@ -651,10 +658,20 @@ fn sync_drive_copies_verifies_and_cleans_up_only_after_verification() {
     assert!(relay.job_dir("j").exists());
 
     std::fs::write(relay.dir.path.join("hash-unavailable"), b"").unwrap();
-    let size_only = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j"}).to_string().as_bytes()).json();
+    let size_only = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j", "cleanup": true}).to_string().as_bytes()).json();
     assert_eq!(size_only["verification"], "size_only");
     assert_eq!(size_only["verified"], json!(true));
+    assert_eq!(size_only["cleaned_up"], json!(false));
+    assert!(relay.job_dir("j").exists(), "size_only verification must not auto-delete local files");
     std::fs::remove_file(relay.dir.path.join("hash-unavailable")).unwrap();
+
+    std::fs::write(relay.dir.path.join("hash-unavailable-exit0"), b"").unwrap();
+    let crypt_size_only = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j", "cleanup": true}).to_string().as_bytes()).json();
+    assert_eq!(crypt_size_only["verification"], "size_only");
+    assert_eq!(crypt_size_only["verified"], json!(true));
+    assert_eq!(crypt_size_only["cleaned_up"], json!(false));
+    assert!(relay.job_dir("j").exists(), "exit-0 no-common-hash must report size_only and not auto-delete");
+    std::fs::remove_file(relay.dir.path.join("hash-unavailable-exit0")).unwrap();
 
     std::fs::write(relay.dir.path.join("hash-mismatch-same-size"), b"").unwrap();
     let corrupted = http(relay.admin, "POST", "/admin/jobs/j/sync-drive", &admin_headers(), json!({"drive_dest": "out/j", "cleanup": true}).to_string().as_bytes()).json();

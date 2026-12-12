@@ -1124,16 +1124,72 @@ fn rclone_check_args(state: &RelayState, source: &str, destination: &str, size_o
     args
 }
 
+fn has_nonzero_differences(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(pos) = rest.find("differences found") {
+        let prefix = rest[..pos].trim_end();
+        if let Some(token) = prefix.split_whitespace().last() {
+            if let Ok(count) = token.parse::<u64>() {
+                if count > 0 {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[pos + "differences found".len()..];
+    }
+    false
+}
+
+fn has_differ_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"differ";
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("differ") {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn rclone_has_check_error(text: &str) -> bool {
+    if has_nonzero_differences(text) || has_differ_word(text) {
+        return true;
+    }
+    let error_markers = [
+        "corrupt",
+        "file not in",
+        "checksum mismatch",
+        "error :",
+        "error:",
+        "critical:",
+        "errors while checking",
+        "failed to ",
+    ];
+    error_markers.iter().any(|marker| text.contains(marker))
+}
+
 fn rclone_lacks_common_hash(output: &crate::util::RunOutput) -> bool {
     if output.spawn_failed || output.timed_out {
         return false;
     }
     let text = format!("{}\n{}", output.stderr, output.stdout).to_lowercase();
-    let mismatch_markers = ["differ", "corrupt", "missing", "not in ", "differences found", "checksum mismatch"];
-    if mismatch_markers.iter().any(|marker| text.contains(marker)) {
+    if rclone_has_check_error(&text) {
         return false;
     }
-    let no_hash_markers = ["no common hash", "hash not supported", "hashes not supported", "could not check without hash"];
+    let no_hash_markers = [
+        "no common hash",
+        "hashes could not be checked",
+        "hash could not be checked",
+        "hash not supported",
+        "hashes not supported",
+        "could not check without hash",
+    ];
     no_hash_markers.iter().any(|marker| text.contains(marker))
 }
 
@@ -1330,7 +1386,7 @@ fn sync_drive(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, A
     } else {
         "failed"
     };
-    let cleaned_up = cleanup && verification != "failed";
+    let cleaned_up = cleanup && verification == "hash";
     if cleaned_up {
         revoke_job(state, job_id)?;
         remove_job(state, job_id)?;
@@ -1698,5 +1754,48 @@ mod tests {
         let expected = available_kib * 1024;
         let tolerance = 2 * 1024 * 1024 * 1024;
         assert!(reported.abs_diff(expected) < tolerance, "statvfs {reported} vs df {expected}");
+    }
+
+    #[test]
+    fn rclone_hash_check_classifier_handles_modern_rclone_notices() {
+        let make = |code: Option<i32>, stderr: &str| crate::util::RunOutput {
+            code,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            timed_out: false,
+            spawn_failed: false,
+        };
+        let crypt_ok = make(
+            Some(0),
+            "2026/12/12 10:00:00 NOTICE: Encrypted drive: No common hash found - not using a hash for checks\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive: 0 differences found\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive: 2 hashes could not be checked\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive: 2 matching files\n",
+        );
+        assert!(rclone_lacks_common_hash(&crypt_ok));
+
+        let gdrive_ok = make(
+            Some(0),
+            "2026/12/12 10:00:00 NOTICE: Google drive: 0 differences found\n\
+             2026/12/12 10:00:00 NOTICE: Google drive: 2 matching files\n",
+        );
+        assert!(!rclone_lacks_common_hash(&gdrive_ok));
+
+        let md5_mismatch = make(
+            Some(1),
+            "2026/12/12 10:00:00 ERROR : model/a.bin: md5 differ\n\
+             2026/12/12 10:00:00 NOTICE: Google drive: 1 differences found\n\
+             2026/12/12 10:00:00 CRITICAL: Failed to check with 1 errors: 1 differences found\n",
+        );
+        assert!(!rclone_lacks_common_hash(&md5_mismatch));
+
+        let conn_refused = make(
+            Some(5),
+            "2026/12/12 10:00:00 NOTICE: http: No common hash found - not using a hash for checks\n\
+             2026/12/12 10:00:00 ERROR : : error reading destination root directory: connection refused\n\
+             2026/12/12 10:00:00 NOTICE: http: 0 differences found\n\
+             2026/12/12 10:00:00 CRITICAL: Failed to check with 1 errors\n",
+        );
+        assert!(!rclone_lacks_common_hash(&conn_refused));
     }
 }
