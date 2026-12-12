@@ -1157,6 +1157,22 @@ fn has_differ_word(text: &str) -> bool {
     false
 }
 
+fn rclone_mentions_no_common_hash(output: &crate::util::RunOutput) -> bool {
+    if output.spawn_failed || output.timed_out {
+        return false;
+    }
+    let text = format!("{}\n{}", output.stderr, output.stdout).to_lowercase();
+    let no_hash_markers = [
+        "no common hash",
+        "hashes could not be checked",
+        "hash could not be checked",
+        "hash not supported",
+        "hashes not supported",
+        "could not check without hash",
+    ];
+    no_hash_markers.iter().any(|marker| text.contains(marker))
+}
+
 fn rclone_has_check_error(text: &str) -> bool {
     if has_nonzero_differences(text) || has_differ_word(text) {
         return true;
@@ -1171,26 +1187,17 @@ fn rclone_has_check_error(text: &str) -> bool {
         "errors while checking",
         "failed to ",
     ];
-    error_markers.iter().any(|marker| text.contains(marker))
+    text.lines()
+        .filter(|line| !line.contains("no common hash"))
+        .any(|line| error_markers.iter().any(|marker| line.contains(marker)))
 }
 
 fn rclone_lacks_common_hash(output: &crate::util::RunOutput) -> bool {
-    if output.spawn_failed || output.timed_out {
+    if !rclone_mentions_no_common_hash(output) {
         return false;
     }
     let text = format!("{}\n{}", output.stderr, output.stdout).to_lowercase();
-    if rclone_has_check_error(&text) {
-        return false;
-    }
-    let no_hash_markers = [
-        "no common hash",
-        "hashes could not be checked",
-        "hash could not be checked",
-        "hash not supported",
-        "hashes not supported",
-        "could not check without hash",
-    ];
-    no_hash_markers.iter().any(|marker| text.contains(marker))
+    !rclone_has_check_error(&text)
 }
 
 fn rclone_failure(label: &str, output: &crate::util::RunOutput) -> ApiError {
@@ -1378,7 +1385,7 @@ fn sync_drive(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, A
     }
     let hash_check = run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, false));
     let verification = if hash_check.code == Some(0) {
-        if rclone_lacks_common_hash(&hash_check) { "size_only" } else { "hash" }
+        if rclone_mentions_no_common_hash(&hash_check) { "size_only" } else { "hash" }
     } else if rclone_lacks_common_hash(&hash_check)
         && run_rclone(state, &rclone_check_args(state, &results_path, &remote_destination, true)).code == Some(0)
     {
@@ -1767,11 +1774,12 @@ mod tests {
         };
         let crypt_ok = make(
             Some(0),
-            "2026/12/12 10:00:00 NOTICE: Encrypted drive: No common hash found - not using a hash for checks\n\
-             2026/12/12 10:00:00 NOTICE: Encrypted drive: 0 differences found\n\
-             2026/12/12 10:00:00 NOTICE: Encrypted drive: 2 hashes could not be checked\n\
-             2026/12/12 10:00:00 NOTICE: Encrypted drive: 2 matching files\n",
+            "2026/12/12 10:00:00 ERROR : No common hash found - not using a hash for checks\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive 'crypt:': 0 differences found\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive 'crypt:': 2 hashes could not be checked\n\
+             2026/12/12 10:00:00 NOTICE: Encrypted drive 'crypt:': 2 matching files\n",
         );
+        assert!(rclone_mentions_no_common_hash(&crypt_ok));
         assert!(rclone_lacks_common_hash(&crypt_ok));
 
         let gdrive_ok = make(

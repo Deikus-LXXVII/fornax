@@ -39,14 +39,14 @@ case "$cmd" in
       exit 1
     fi
     if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable-exit0" ]; then
-      echo "NOTICE: Encrypted drive: No common hash found - not using a hash for checks" >&2
-      echo "NOTICE: Encrypted drive: 0 differences found" >&2
-      echo "NOTICE: Encrypted drive: 2 hashes could not be checked" >&2
-      echo "NOTICE: Encrypted drive: 2 matching files" >&2
+      echo "ERROR : No common hash found - not using a hash for checks" >&2
+      echo "NOTICE: Encrypted drive 'crypt:': 0 differences found" >&2
+      echo "NOTICE: Encrypted drive 'crypt:': 2 hashes could not be checked" >&2
+      echo "NOTICE: Encrypted drive 'crypt:': 2 matching files" >&2
       exit 0
     fi
     if [ "$size_only" = 0 ] && [ -e "$here/hash-unavailable" ]; then
-      echo "NOTICE: No common hash found - not using a hash for checks" >&2
+      echo "ERROR : No common hash found - not using a hash for checks" >&2
       exit 1
     fi
     diff -rq "$source_path" "$destination_path" >/dev/null
