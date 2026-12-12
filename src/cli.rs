@@ -18,7 +18,10 @@ use crate::waiter::ensure_runtime_request_valid;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub const USAGE: &str = "fornax 1.0.0
+pub const USAGE: &str = concat!(
+    "fornax ",
+    env!("CARGO_PKG_VERSION"),
+    "
 
 Usage: fornax <command> [options]
 
@@ -44,7 +47,8 @@ Commands:
   relay sync-drive --job-id ID --drive-dest PATH [--cleanup]
   relay helper [--session NAME] [--out FILE]
   --version
-";
+"
+);
 
 struct Args {
     items: Vec<String>,

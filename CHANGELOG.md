@@ -1,13 +1,14 @@
-## Unreleased
+## 1.1.0
 
 ### Relay
 
-- New `fornax-relay` binary alias, `fornax relay` CLI, and `fornax_relay` MCP tool (ten tools in total). The relay has a worker listener for Colab VMs and a separate admin listener, streams files in 64 KiB blocks, supports `Range` resume, and stores only SHA-256 hashes of job tokens.
-- `fornax_transfer.py`, a standard-library Python helper, pulls staging and shared files and pushes results with retries and SHA-256 verification.
+- New `fornax-relay` binary alias, `fornax relay` CLI, and `fornax_relay` MCP tool (ten tools in total). The relay separates the worker listener for Colab VMs from the admin listener, streams files in 64 KiB blocks, supports `Range` resume, enforces `X-Content-SHA256` on uploads, verifies hashes before cleanup on Drive sync, and stores only SHA-256 hashes of job tokens.
+- `fornax_transfer.py`, a standard-library Python helper, pulls staging and shared files and pushes results with retries and SHA-256 verification without installing `rclone` inside Colab VMs.
 - `frx_` relay tokens are scrubbed from stored and returned text.
 
-### Fixes
+### Preflight & Fixes
 
+- GPU and CPU preflight checklists require reviewing job scripts with Claude before requesting a VM.
 - `fornax launch`, `fornax wait`, `fornax stop`, and `fornax status --extend-auto-stop` now wake an idle `fornax-daemon`, so new sessions are probed immediately instead of after the 300 s idle sleep. With the daemon running, `fornax launch` goes through `daemon.sock`.
 - The daemon logs failed VM probes and `completed`, `failed`, and `session_lost` transitions to its stderr log.
 - `fornax_launch_job` warns, without blocking, when a command runs `apt-get ... rclone` or `rclone copy|sync|move|ls|lsd` inside the VM.
