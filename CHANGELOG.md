@@ -12,8 +12,8 @@
 
 ### Experiment planning
 
-- New read-only `fornax_plan_job` tool (eleven tools in total). For each candidate accelerator it recommends `high_mem` and gives an expected duration and CU from similar past experiment cards (same script digest first, then same project), the stored per-tier `rates_cu_per_hour` and capacity history. Without a stored rate for a tier it uses the median `estimated_cu` of similar runs. Fewer than 2 similar runs means low confidence, and it warns when the requested `steps` cannot be applied. It never allocates a VM or calls Colab.
-- `fornax_launch_job` accepts `experiment` (experiment metadata) and `preflight`. Each finished job is archived as an experiment card (schema 2) with its telemetry. The card's CU estimate uses the per-tier rate and falls back to the account balance change over the run, but only when no other job overlapped it, the balance did not rise during the run and every snapshot knows its assignment count.
+- New read-only `fornax_plan_job` tool (eleven tools in total). For each candidate accelerator it gives an expected duration and CU from similar past experiment cards (same script digest first, then same project), the stored per-tier `rates_cu_per_hour` and capacity history. When a tier has no stored rate and `steps` scaling does not apply, it uses the median `estimated_cu` of similar runs. The top-level `recommendation` names one accelerator and whether to use `high_mem`. Fewer than 2 similar runs means low confidence, and it warns when the requested `steps` cannot be applied. It never allocates a VM or calls Colab.
+- `fornax_launch_job` accepts `experiment` (experiment metadata) and `preflight`. Each finished job is archived as an experiment card (schema 2) with its telemetry. The card's CU estimate uses the per-tier rate and falls back to the account balance change over the run only when usage snapshots bracket the run, no other Fornax job overlapped it, the balance never rose during the run and every snapshot in the run reports at most one active assignment.
 - `fornax_overview(verbose=true)` shows `usage_rate_cu_per_hour` from the latest usage snapshot.
 
 ### Fixes
