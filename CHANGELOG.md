@@ -10,6 +10,12 @@
 - `fornax launch` defaults `auto_stop` to on (`--no-auto-stop` opts out and warns in the direct path too), accepts `--artifacts-json`, and `fornax status --job` shows `delivery`.
 - `fornax_job_status` and `fornax_overview` show delivery state. The compact overview adds an `attention` list for failed deliveries and relay copies expiring within 24 hours. The relay status response adds `purge_at` and `retention_sec`.
 
+### Experiment planning
+
+- New `fornax_plan_job` tool (eleven tools in total) forecasts duration and CU cost per accelerator tier from earlier similar runs, using recorded `usage_rate_cu_per_hour` or the balance change over a run when only that job used the account. It warns when the requested steps cannot be applied.
+- `fornax_launch_job` accepts `experiment` and archives each finished job as an experiment card (schema 2) with its telemetry.
+- The overview keeps `usage_rate_cu_per_hour` from the latest usage snapshot.
+
 ### Fixes
 
 - A queued GPU wait whose deadline already passed now times out before any attempt, including the first.
