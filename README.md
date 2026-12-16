@@ -123,6 +123,33 @@ fornax relay sync-drive --job-id run1 --drive-dest Colab-Jobs/proj/run1/results 
 
 With `--session`, `stage` writes `/content/fornax_transfer.py` and a private `/dev/shm/.fornax_relay.json` into the VM and never prints the token. Without a session the token stays withheld unless you pass `--print-token` in a local terminal. In the VM, `python3 /content/fornax_transfer.py pull <dir>` writes staging files to `<dir>` and shared files to `<dir>/shared`; `push <dir>` uploads to the job results area. Shared Drive sources are cached once under `shared/` and granted read-only per job by prefix. A shared source is copied as a directory tree.
 
+### Artifact delivery
+
+Pass `artifacts` to `fornax_launch_job` and the daemon takes the job's output files from the VM to Drive without you polling.
+
+```json
+{"artifacts": {"relay_job_id": "run1", "output_dir": "/content/out", "required": ["model.safetensors", "logs/*.txt"], "drive_dest": "Colab-Jobs/proj/run1/results", "sync_on_finish": true}}
+```
+
+Launch is refused unless the relay job is already staged on the session (`fornax_relay stage ... session`) and `FORNAX_RELAY_ADMIN_URL` is set, so a missing token never surfaces after hours of training. `relay_job_id` defaults to the fornax job id. `required` globs are relative to `output_dir` (`*` stays inside one directory, `**` crosses directories).
+
+The daemon stores one delivery per job in SQLite and moves it through these states. Every transition is idempotent and a daemon restart resumes from the last state reached.
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Job still running |
+| `training_completed` | Job exited; the VM uploads `output_dir` with `fornax_transfer.py push` (SHA-256 checked by the relay) |
+| `uploaded_to_relay` | Upload finished |
+| `manifest_verified` | Every `required` glob matched at least one uploaded file; the VM may stop now |
+| `synced_to_drive` | Relay copied the results to Drive |
+| `drive_hash_verified` | Drive copy matched by hash |
+| `cleanup_completed` | Relay copy deleted |
+| `failed` | `failed.step`, `failed.error`, `failed.retries`; only the failed step is retried, at most 3 times with 30 s, 120 s and 480 s backoff |
+
+An `auto_stop` VM is held until the upload attempt finishes (success or retries used up, at most 2 hours after the job ended), then stops on the next poll. Drive sync never delays the stop. A size-only Drive verification ends at `synced_to_drive` with a warning and never deletes the relay copy. A missing required file or a lost session fails at once without retries. `sync_on_finish: false` ends at `manifest_verified`.
+
+`fornax_job_status` shows `delivery`. The `fornax_overview` `attention` list names jobs whose delivery failed or whose relay copy expires within 24 hours (`purge_at` from the relay: token expiry plus `FORNAX_RELAY_RETENTION_SEC`). Set `ttl_sec` on `stage` long enough for the whole training run, because the VM needs a live token to upload.
+
 ## Agent integration (MCP)
 
 ```bash

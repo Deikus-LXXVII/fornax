@@ -1,3 +1,4 @@
+use crate::delivery::Delivery;
 use crate::engine::Engine;
 use crate::store::Store;
 use serde_json::{json, Value};
@@ -140,21 +141,37 @@ pub fn full_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Error
     let jobs = engine.store.list_jobs("")?;
     let running = jobs.iter().filter(|job| job.status == "running").count();
     let waits = engine.store.list_waits(true)?;
+    let deliveries = engine.store.list_deliveries()?;
+    let mut job_payloads: Vec<Value> = Vec::new();
+    for job in jobs.iter().take(30) {
+        let mut payload = job.to_json(now);
+        if let Some(delivery) = deliveries.iter().find(|delivery| delivery.job_id == job.job_id) {
+            payload["delivery"] = delivery.to_json(now);
+        }
+        job_payloads.push(payload);
+    }
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "ts": now,
         "usage": engine.store.latest_usage()?,
         "active_sessions_count": sessions.len(),
         "active_jobs_count": running,
+        "attention": attention_entries(&deliveries, now),
+        "journal_write_failures": engine.journal_write_failures(),
         "sessions": sessions.iter().map(|session| session.to_json(now)).collect::<Vec<_>>(),
-        "jobs": jobs.iter().take(30).map(|job| job.to_json(now)).collect::<Vec<_>>(),
+        "jobs": job_payloads,
         "queue": waits.iter().map(|wait| wait.to_json()).collect::<Vec<_>>(),
         "capacity": engine.store.capacity_summary(168, now)?,
         "poller": engine.last_poll_status(),
     }))
 }
 
+pub fn attention_entries(deliveries: &[Delivery], now: f64) -> Vec<Value> {
+    deliveries.iter().filter_map(|delivery| delivery.attention_entry(now)).collect()
+}
+
 pub const COMPACT_OVERVIEW_BUDGET: usize = 1400;
+const MAX_COMPACT_ATTENTION: usize = 3;
 const MAX_COMPACT_JOBS: usize = 6;
 const MAX_COMPACT_VMS: usize = 5;
 const MAX_COMPACT_WAITS: usize = 3;
@@ -189,6 +206,10 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
     let jobs = engine.store.list_jobs("")?;
     let waits = engine.store.list_waits(true)?;
     let usage = engine.store.latest_usage()?;
+    let deliveries = engine.store.list_deliveries()?;
+    let mut attention_list = attention_entries(&deliveries, now);
+    let mut hidden_attention = attention_list.len().saturating_sub(MAX_COMPACT_ATTENTION);
+    attention_list.truncate(MAX_COMPACT_ATTENTION);
 
     let mut vm_entries: Vec<Value> = sessions
         .iter()
@@ -224,6 +245,10 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
                 "stop": job.auto_stop_in_sec(now),
                 "eff": job.efficiency.hint.as_ref().map(crate::efficiency::compact_hint),
                 "dx": job.diagnosis.as_ref().and_then(|found| found.get("kind").cloned()),
+                "dl": deliveries
+                    .iter()
+                    .find(|delivery| delivery.job_id == job.job_id && !delivery.is_settled())
+                    .map(|delivery| delivery.state_name()),
             }))
         })
         .collect();
@@ -233,6 +258,7 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
         .collect();
 
     let hidden = |total: usize, cap: usize| total.saturating_sub(cap);
+    let journal_failures = engine.journal_write_failures();
     let mut hidden_jobs = hidden(job_entries.len(), MAX_COMPACT_JOBS) + jobs.len().saturating_sub(relevant.len());
     let mut hidden_vms = hidden(vm_entries.len(), MAX_COMPACT_VMS);
     let mut hidden_waits = hidden(wait_entries.len(), MAX_COMPACT_WAITS);
@@ -247,10 +273,13 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
             "vms": vm_entries,
             "jobs": job_entries,
             "q": wait_entries,
+            "attention": attention_list,
+            "journal_write_failures": (journal_failures > 0).then_some(journal_failures),
             "more": {
                 "jobs": (hidden_jobs > 0).then_some(hidden_jobs),
                 "vms": (hidden_vms > 0).then_some(hidden_vms),
                 "q": (hidden_waits > 0).then_some(hidden_waits),
+                "attention": (hidden_attention > 0).then_some(hidden_attention),
             },
         }));
         if candidate.to_string().len() <= COMPACT_OVERVIEW_BUDGET {
@@ -271,6 +300,9 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
         } else if !wait_entries.is_empty() {
             wait_entries.pop();
             hidden_waits += 1;
+        } else if !attention_list.is_empty() {
+            attention_list.pop();
+            hidden_attention += 1;
         } else {
             return Ok(candidate);
         }

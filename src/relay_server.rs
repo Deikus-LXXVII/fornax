@@ -1325,6 +1325,8 @@ fn job_status(state: &RelayState, job_id: &str) -> Result<Value, ApiError> {
     Ok(json!({
         "job_id": job_id,
         "expires_at": row.map(|(expires_at, _)| expires_at),
+        "purge_at": row.map(|(expires_at, _)| expires_at.saturating_add(i64::try_from(state.config.retention_sec).unwrap_or(i64::MAX))),
+        "retention_sec": state.config.retention_sec,
         "revoked": row.is_none_or(|(_, revoked)| revoked != 0),
         "staging": entries_json(&staging),
         "results": entries_json(&results),

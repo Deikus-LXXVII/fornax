@@ -3,6 +3,8 @@ pub mod cli;
 pub mod colab;
 pub mod config;
 pub mod daemon;
+pub mod delivery;
+pub mod delivery_store;
 pub mod diagnosis;
 pub mod efficiency;
 pub mod engine;

@@ -15,6 +15,15 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 pub const MAX_WAIT_SEC: i64 = 43_200;
+const AUTO_STOP_DISABLED_WARNING: &str =
+    "auto_stop=false: the VM keeps billing compute units until you call fornax_stop_session; fornax will not stop it after this job.";
+
+fn append_warning(response: &mut Value, warning: &str) {
+    match response.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(existing) => existing.push(json!(warning)),
+        None => response["warnings"] = json!([warning]),
+    }
+}
 
 pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tools);
 
@@ -31,7 +40,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_overview",
-            "description": "Compact snapshot: compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits. verbose=true returns the full dump.",
+            "description": "Compact snapshot: compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits, and an attention list of jobs whose artifact delivery failed or whose relay copy expires within 24 hours. verbose=true returns the full dump.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -84,7 +93,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_launch_job",
-            "description": "Launch a detached command on an active session with progress monitoring, idle and divergence watchdogs, and optional auto_stop.",
+            "description": "Launch a detached command on an active session with progress monitoring, idle and divergence watchdogs, and auto_stop (default true). Optional artifacts makes fornax deliver the job's output files: after the job exits the daemon uploads output_dir to the relay, checks every required glob matched a file, lets the VM stop, then syncs to Drive and cleans the relay only after hash verification. The relay job must already be staged on the session. Delivery state appears in fornax_job_status and fornax_overview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -94,8 +103,12 @@ fn build_tools() -> Vec<Value> {
                     "progress_path": {"type": "string", "default": ""},
                     "log_path": {"type": "string", "default": ""},
                     "proc_pattern": {"type": "string", "default": "", "description": "Optional linear-time regex for the job process; empty tracks the launched PID/PGID."},
-                    "auto_stop": {"type": "boolean", "default": false},
+                    "auto_stop": {"type": "boolean", "default": true, "description": "Stop the VM after the job ends. Defaults to true; false keeps billing until you stop the session and returns a warning."},
                     "disable_idle_watchdog": {"type": "boolean", "default": false, "description": "Strongly discouraged: turns off the 5-minute idle watchdog."},
+                    "artifacts": {
+                        "type": "object",
+                        "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (default: the fornax job id; must already be staged on the session), sync_on_finish (default true)}.",
+                    },
                 },
                 "required": ["session", "name", "command"],
                 "additionalProperties": false,
@@ -103,7 +116,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_job_status",
-            "description": "Job status, progress, loss, alerts, diagnosis, efficiency_hint, and log tail. extend_auto_stop_sec (60-1800) moves a pending auto-stop deadline to now+N; there is no way to cancel it.",
+            "description": "Job status, progress, loss, alerts, diagnosis, efficiency_hint, log tail, and artifact delivery state. extend_auto_stop_sec (60-1800) moves a pending auto-stop deadline to now+N; there is no way to cancel it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -345,17 +358,25 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
             Ok(json!({"sessions": sessions.iter().map(|session| session.to_json(now)).collect::<Vec<_>>()}))
         }
         "fornax_wait_gpu" => wait_gpu(engine, &args, now),
-        "fornax_launch_job" => engine.launch_job(LaunchArgs {
-            session: arg_str(&args, "session").to_string(),
-            name: arg_str(&args, "name").to_string(),
-            command: arg_str(&args, "command").to_string(),
-            progress_path: arg_str(&args, "progress_path").to_string(),
-            log_path: arg_str(&args, "log_path").to_string(),
-            proc_pattern: arg_str(&args, "proc_pattern").to_string(),
-            auto_stop: arg_bool(&args, "auto_stop", false),
-            disable_idle_watchdog: arg_bool(&args, "disable_idle_watchdog", false),
-            preflight: None,
-        }),
+        "fornax_launch_job" => {
+            let auto_stop = arg_bool(&args, "auto_stop", true);
+            let mut launched = engine.launch_job(LaunchArgs {
+                session: arg_str(&args, "session").to_string(),
+                name: arg_str(&args, "name").to_string(),
+                command: arg_str(&args, "command").to_string(),
+                progress_path: arg_str(&args, "progress_path").to_string(),
+                log_path: arg_str(&args, "log_path").to_string(),
+                proc_pattern: arg_str(&args, "proc_pattern").to_string(),
+                auto_stop,
+                disable_idle_watchdog: arg_bool(&args, "disable_idle_watchdog", false),
+                preflight: None,
+                artifacts: args.get("artifacts").cloned(),
+            })?;
+            if !auto_stop {
+                append_warning(&mut launched, AUTO_STOP_DISABLED_WARNING);
+            }
+            Ok(launched)
+        }
         "fornax_job_status" => {
             if arg_bool(&args, "refresh", true) {
                 engine.poll_now()?;
@@ -377,10 +398,27 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
             }
             if job_id.is_empty() {
                 let jobs = engine.store.list_jobs("")?;
-                return Ok(json!({"jobs": jobs.iter().take(30).map(|job| job.summary_json(now)).collect::<Vec<_>>()}));
+                let summaries = jobs
+                    .iter()
+                    .take(30)
+                    .map(|job| {
+                        let mut summary = job.summary_json(now);
+                        if let Some(delivery) = engine.store.get_delivery(&job.job_id)? {
+                            summary["delivery"] = json!(delivery.state_name());
+                        }
+                        Ok(summary)
+                    })
+                    .collect::<ToolResult<Vec<_>>>()?;
+                return Ok(json!({"jobs": summaries}));
             }
             match engine.store.get_job(&job_id)? {
-                Some(job) => Ok(job.to_json(now)),
+                Some(job) => {
+                    let mut payload = job.to_json(now);
+                    if let Some(delivery) = engine.store.get_delivery(&job.job_id)? {
+                        payload["delivery"] = delivery.to_json(now);
+                    }
+                    Ok(payload)
+                }
                 None => Ok(Value::Null),
             }
         }

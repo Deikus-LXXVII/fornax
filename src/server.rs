@@ -205,6 +205,7 @@ impl ServerContext {
             ("POST", "/api/wake") if origin == Origin::Unix => {
                 self.engine.waker.wake();
                 self.engine.queue_waker.wake();
+                self.engine.delivery_waker.wake();
                 Ok(json_response(200, &json!({"status": "ok"})))
             }
             ("POST", "/mcp/call") if origin == Origin::Unix => {

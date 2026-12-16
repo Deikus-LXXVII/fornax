@@ -54,7 +54,10 @@ pub struct FakeState {
     pub capabilities_calls: usize,
     pub exec_calls: usize,
     pub launch_scripts: Vec<String>,
+    pub exec_hook: Option<ExecHook>,
 }
+
+pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
 
 pub struct FakeColab {
     pub state: Mutex<FakeState>,
@@ -180,6 +183,18 @@ impl Colab for FakeColab {
     }
 
     fn exec_python(&self, session: &str, code: &str, _timeout_sec: u64) -> ValidationResult<CommandResult> {
+        let hook = self.with(|state| state.exec_hook.clone());
+        if let Some(hook) = hook {
+            if !code.contains("__FORNAX_PROBE__") {
+                if let Some(result) = hook(session, code) {
+                    self.with(|state| {
+                        state.exec_calls += 1;
+                        state.launch_scripts.push(code.to_string());
+                    });
+                    return Ok(result);
+                }
+            }
+        }
         self.with(|state| {
             state.exec_calls += 1;
             if code.contains("__FORNAX_PROBE__") && !code.contains("__FORNAX_LAUNCH__") {

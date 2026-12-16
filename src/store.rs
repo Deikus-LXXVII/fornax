@@ -611,7 +611,7 @@ impl Store {
         &self.db_path
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -624,6 +624,7 @@ impl Store {
         for (column, declaration) in JOB_MIGRATIONS {
             ensure_column(&conn, "jobs", column, declaration)?;
         }
+        conn.execute_batch(crate::delivery_store::DELIVERY_SCHEMA)?;
         Ok(())
     }
 
@@ -1289,7 +1290,7 @@ impl Store {
             [session],
             |row| row.get(0),
         )?;
-        if blocking > 0 {
+        if blocking > 0 || crate::delivery_store::upload_holds_session(&conn, session, now)? {
             return Ok(false);
         }
         let job_deadline: Option<f64> = conn.query_row(

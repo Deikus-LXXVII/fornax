@@ -1,3 +1,18 @@
+## Unreleased
+
+### Artifact delivery
+
+- `fornax_launch_job` accepts `artifacts` (`output_dir`, `required` globs, `drive_dest`, `relay_job_id`, `sync_on_finish`). The daemon uploads the outputs from the VM to the relay, checks the required files, lets the VM stop, then syncs to Drive and cleans the relay only after hash verification. State is stored in the new `deliveries` table, transitions are idempotent, and a restart resumes from the last state. Failed steps retry up to three times with backoff.
+- An `auto_stop` VM is held until its upload attempt finishes (at most 2 hours after the job ended); Drive sync never delays the stop.
+- `fornax_job_status` and `fornax_overview` show delivery state. The compact overview adds an `attention` list for failed deliveries and relay copies expiring within 24 hours. The relay status response adds `purge_at` and `retention_sec`.
+
+### Fixes
+
+- A queued GPU wait whose deadline already passed now times out before any attempt, including the first.
+- Reusing an active session now requires its accelerator to be in the requested tiers, otherwise `session_accelerator_mismatch`. An async wait that reuses a session no longer arms the 7-minute safety-net stop.
+- `fornax_launch_job` defaults `auto_stop` to `true`; `auto_stop=false` still works and adds a warning.
+- Experiment journal write errors are logged and counted as `journal_write_failures` in the overview.
+
 ## 1.1.0
 
 ### Relay

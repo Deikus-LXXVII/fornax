@@ -181,6 +181,16 @@ fn queue_loop(engine: Arc<Engine>, stop: Arc<AtomicBool>, log: Arc<DaemonLog>) {
     }
 }
 
+fn delivery_loop(engine: Arc<Engine>, stop: Arc<AtomicBool>, log: Arc<DaemonLog>) {
+    while !stop.load(Ordering::SeqCst) {
+        if let Err(error) = engine.spawn_due_deliveries(now_ts()) {
+            log.write(&format!("delivery error: {error}"));
+        }
+        let pause = if engine.store.has_unsettled_deliveries().unwrap_or(false) { 5 } else { 60 };
+        engine.delivery_waker.wait(Duration::from_secs(pause));
+    }
+}
+
 pub fn run_daemon(cfg: Config) -> Result<(), String> {
     let auth_token = resolve_auth_token();
     let hosts: Vec<String> = cfg
@@ -228,6 +238,11 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
         handles.push(thread::spawn(move || queue_loop(engine, stop, log)));
     }
 
+    {
+        let (engine, stop, log) = (engine.clone(), stop.clone(), log.clone());
+        handles.push(thread::spawn(move || delivery_loop(engine, stop, log)));
+    }
+
     let banner = format!(
         "fornax-daemon {} listening on {} port {} socket={} db={}",
         env!("CARGO_PKG_VERSION"),
@@ -245,6 +260,7 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
     }
     engine.waker.wake();
     engine.queue_waker.wake();
+    engine.delivery_waker.wake();
     for handle in handles {
         let _ = handle.join();
     }

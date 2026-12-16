@@ -314,12 +314,16 @@ pub fn render_relay_config(relay_public_url: &str, token: &str, job_id: &str) ->
     json!({"url": relay_public_url, "token": token, "job_id": job_id}).to_string()
 }
 
-pub fn build_vm_install_script(config_json: Option<&str>) -> String {
+pub fn helper_install_code() -> String {
     let helper_literal = serde_json::to_string(TRANSFER_HELPER_PY).unwrap_or_else(|_| "\"\"".to_string());
-    let mut script = format!(
+    format!(
         "import os\nhelper_source = {helper_literal}\nwith open({helper_path}, 'w', encoding='utf-8') as handle:\n    handle.write(helper_source)\nos.chmod({helper_path}, 0o700)\n",
         helper_path = json!(HELPER_VM_PATH),
-    );
+    )
+}
+
+pub fn build_vm_install_script(config_json: Option<&str>) -> String {
+    let mut script = helper_install_code();
     if let Some(config) = config_json {
         let config_literal = serde_json::to_string(config).unwrap_or_else(|_| "\"\"".to_string());
         script.push_str(&format!(

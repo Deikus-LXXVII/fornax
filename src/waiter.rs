@@ -1,6 +1,6 @@
 use crate::capabilities::{validate_runtime_request, validate_session_name};
 use crate::colab::Colab;
-use crate::errors::{ToolError, ToolResult};
+use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::store::{CapacityEvent, Store};
 use crate::util::{now_ts, random_unit, truncate_chars};
 use serde_json::{json, Value};
@@ -132,21 +132,46 @@ pub fn attempt_tier(
     Ok(None)
 }
 
-pub fn existing_session_result(colab: &dyn Colab, session: &str) -> Option<Value> {
+fn same_accelerator(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+pub fn existing_session_result(
+    colab: &dyn Colab,
+    session: &str,
+    tiers: &[String],
+) -> Result<Option<Value>, CapabilityValidationError> {
     let existing = colab.list_sessions();
     if !existing.ok {
-        return None;
+        return Ok(None);
     }
-    existing.find_active(session).map(|live| {
-        json!({
-            "allocated": true,
-            "reused": true,
-            "session": session,
-            "accelerator": if live.accelerator.is_empty() { "CPU" } else { live.accelerator.as_str() },
-            "wait_sec": 0.0,
-            "attempts": [],
-        })
-    })
+    let Some(live) = existing.find_active(session) else {
+        return Ok(None);
+    };
+    let accelerator = if live.accelerator.is_empty() { "CPU" } else { live.accelerator.as_str() };
+    if !tiers.iter().any(|tier| same_accelerator(tier, accelerator)) {
+        return Err(CapabilityValidationError::new(
+            "session_accelerator_mismatch",
+            format!(
+                "active session '{session}' already runs on {accelerator}, which is not in the requested tiers [{}]",
+                tiers.join(", ")
+            ),
+            "tiers",
+            json!(tiers),
+            json!([accelerator]),
+            format!(
+                "Reuse '{session}' by requesting tier {accelerator}, stop it with fornax_stop_session, or pick another session name."
+            ),
+        ));
+    }
+    Ok(Some(json!({
+        "allocated": true,
+        "reused": true,
+        "session": session,
+        "accelerator": accelerator,
+        "wait_sec": 0.0,
+        "attempts": [],
+    })))
 }
 
 pub struct WaitRequest<'a> {
@@ -170,7 +195,7 @@ pub fn wait_for_runtime(
     let mut attempts: Vec<Value> = Vec::new();
     let mut attempt_num: u32 = 0;
 
-    if let Some(reused) = existing_session_result(colab, &clean_session) {
+    if let Some(reused) = existing_session_result(colab, &clean_session, &ordered_tiers)? {
         return Ok(reused);
     }
 

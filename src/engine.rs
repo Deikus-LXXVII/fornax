@@ -2,6 +2,7 @@ use crate::capabilities::{validate_existing_session_arg, validate_proc_pattern};
 use crate::errors::CapabilityValidationError;
 use crate::colab::{Colab, StopOutcome};
 use crate::config::Config;
+use crate::delivery::{ArtifactSpec, Stage};
 use crate::diagnosis::diagnose;
 use crate::efficiency::{
     detect_inefficiency, is_gpu_tier, sample_from_probe, ALERT_LOW_GPU, ALERT_LOW_VRAM, NOTIFIED_LOW_GPU,
@@ -23,8 +24,8 @@ use crate::watchdog::{
 use crate::webhook::Notifier;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -131,6 +132,7 @@ pub struct LaunchArgs {
     pub auto_stop: bool,
     pub disable_idle_watchdog: bool,
     pub preflight: Option<Value>,
+    pub artifacts: Option<Value>,
 }
 
 pub struct Engine {
@@ -140,10 +142,13 @@ pub struct Engine {
     pub notifier: Arc<dyn Notifier>,
     pub waker: Arc<Waker>,
     pub queue_waker: Arc<Waker>,
+    pub delivery_waker: Arc<Waker>,
     poll_state: Mutex<PollState>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_poll: Mutex<Value>,
     queue_processor_active: AtomicBool,
+    pub(crate) delivery_inflight: Mutex<HashSet<String>>,
+    journal_write_failures: AtomicU64,
 }
 
 fn compact_payload(entries: Vec<(&str, Value)>) -> Value {
@@ -210,11 +215,18 @@ impl Engine {
             notifier,
             waker: Arc::new(Waker::default()),
             queue_waker: Arc::new(Waker::default()),
+            delivery_waker: Arc::new(Waker::default()),
             poll_state: Mutex::new(PollState::default()),
             session_locks: Mutex::new(HashMap::new()),
             last_poll: Mutex::new(json!({"ts": null, "result": null, "error": null})),
             queue_processor_active: AtomicBool::new(false),
+            delivery_inflight: Mutex::new(HashSet::new()),
+            journal_write_failures: AtomicU64::new(0),
         }
+    }
+
+    pub fn journal_write_failures(&self) -> u64 {
+        self.journal_write_failures.load(Ordering::SeqCst)
     }
 
     fn session_lock(&self, session: &str) -> Arc<Mutex<()>> {
@@ -407,6 +419,7 @@ impl Engine {
                 Transition::SessionLost => "session_lost",
             };
             eprintln!("fornax job {} session={} transition={label}", job.job_id, job.session_name);
+            self.delivery_waker.wake();
         }
         match transition {
             Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
@@ -495,7 +508,13 @@ impl Engine {
             "efficiency_hint": job.efficiency.hint,
             "last_line": truncate_chars(&scrub_colab_output(&job.last_line), 240),
         });
-        let _ = append_experiment(&self.cfg.experiments_dir(), &record, now);
+        if let Err(error) = append_experiment(&self.cfg.experiments_dir(), &record, now) {
+            let failures = self.journal_write_failures.fetch_add(1, Ordering::SeqCst) + 1;
+            eprintln!(
+                "fornax experiment journal write failed job={} event={event} total_failures={failures}: {error}",
+                job.job_id
+            );
+        }
     }
 
     fn send_stop_warnings(&self, state: &mut PollState, now: f64) -> ToolResult<usize> {
@@ -707,6 +726,14 @@ impl Engine {
         let _session_guard = session_mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let clean_session = self.verify_active_session(&requested_session)?;
         let job_id = format!("job-{}", random_hex(5));
+        let artifact_spec = match &args.artifacts {
+            Some(raw) => {
+                let spec = ArtifactSpec::parse(raw, &job_id)?;
+                self.check_relay_ready_for(&clean_session, &spec)?;
+                Some(spec)
+            }
+            None => None,
+        };
         let slug: String = args
             .name
             .chars()
@@ -736,9 +763,12 @@ impl Engine {
             Err(error) => return Err(error.into()),
         };
         let launcher_pid = parse_launcher_pid(&result.stdout);
-        let job = self.store.create_job_and_clear_stop_state(
+        if let Some(spec) = &artifact_spec {
+            self.store.create_delivery(&job_id, spec, now_ts())?;
+        }
+        let created = self.store.create_job_and_clear_stop_state(
             NewJob {
-                job_id: Some(job_id),
+                job_id: Some(job_id.clone()),
                 name: args.name.trim().to_string(),
                 session_name: clean_session,
                 command: args.command,
@@ -752,13 +782,26 @@ impl Engine {
                 preflight: args.preflight,
             },
             now_ts(),
-        )?;
+        );
+        let job = match created {
+            Ok(job) => job,
+            Err(error) => {
+                if artifact_spec.is_some() {
+                    let _ = self.store.remove_delivery(&job_id);
+                }
+                return Err(error.into());
+            }
+        };
         self.waker.wake();
         let mut response = json!({
             "launched": true,
             "job": job.to_json(now_ts()),
             "output": truncate_chars(&result.stdout, 300),
         });
+        if let Some(spec) = &artifact_spec {
+            response["artifacts"] = spec.to_json();
+            response["delivery"] = json!({"state": Stage::Pending.as_str()});
+        }
         if warns_about_inside_vm_transfer(&job.command) {
             response["warnings"] = json!([INSIDE_VM_TRANSFER_WARNING]);
         }
@@ -861,16 +904,25 @@ impl Engine {
     fn settle_wait(&self, wait: &WaitRow, result: &Value, now: f64) -> ToolResult<()> {
         if result.get("allocated").and_then(Value::as_bool) == Some(true) {
             let tier = result.get("accelerator").and_then(Value::as_str).unwrap_or("").to_string();
+            let reused = result.get("reused").and_then(Value::as_bool) == Some(true);
             if self.store.finish_wait(&wait.wait_id, "allocated", Some(&tier), None)? {
-                self.store.set_session_auto_stop(
-                    &wait.session_name,
-                    now + QUEUE_SAFETY_SEC,
-                    "gpu_allocated_unclaimed",
-                    &tier,
-                    now,
-                )?;
-                self.notifier
-                    .notify(&self.wait_payload(wait, "gpu_allocated", "allocated", Some(&tier), None));
+                if !reused {
+                    self.store.set_session_auto_stop(
+                        &wait.session_name,
+                        now + QUEUE_SAFETY_SEC,
+                        "gpu_allocated_unclaimed",
+                        &tier,
+                        now,
+                    )?;
+                }
+                let mut payload = self.wait_payload(wait, "gpu_allocated", "allocated", Some(&tier), None);
+                if reused {
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.remove("auto_stop_in_sec");
+                        fields.insert("reused".to_string(), json!(true));
+                    }
+                }
+                self.notifier.notify(&payload);
             }
             return Ok(());
         }
@@ -895,16 +947,16 @@ impl Engine {
     }
 
     fn attempt_wait(&self, wait: &WaitRow, now: f64) -> ToolResult<Option<Value>> {
-        if let Some(reused) = existing_session_result(self.colab.as_ref(), &wait.session_name) {
+        if let Some(reused) = existing_session_result(self.colab.as_ref(), &wait.session_name, &wait.tiers)? {
             return Ok(Some(reused));
         }
         let started = Instant::now();
         let base_elapsed = (now - wait.created_at).max(0.0);
         let mut attempts: Vec<Value> = Vec::new();
         let attempt_number = u32::try_from(wait.attempts).unwrap_or(0) + 1;
-        for (index, tier) in wait.tiers.iter().enumerate() {
+        for tier in &wait.tiers {
             let elapsed = base_elapsed + started.elapsed().as_secs_f64();
-            if (index > 0 || wait.attempts > 0) && elapsed >= wait.max_wait_sec as f64 {
+            if elapsed >= wait.max_wait_sec as f64 {
                 return Ok(Some(json!({"allocated": false, "timed_out": true})));
             }
             let context = AttemptContext {
@@ -927,7 +979,7 @@ impl Engine {
         let mut processed = 0;
         for wait in waits {
             processed += 1;
-            if wait.attempts > 0 && now >= wait.deadline_at {
+            if now >= wait.deadline_at {
                 self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), now)?;
                 continue;
             }
