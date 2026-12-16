@@ -88,7 +88,8 @@ struct VmControls {
     upload_attempts: AtomicUsize,
     fail_uploads: AtomicBool,
     config_job: Mutex<Option<String>>,
-    upload_delay_ms: AtomicU64,
+    upload_advances_clock_secs: AtomicU64,
+    fake_elapsed: Arc<Mutex<f64>>,
     panic_on_upload: AtomicBool,
     gate: Mutex<Option<Arc<UploadGate>>>,
 }
@@ -122,7 +123,11 @@ impl Fixture {
     fn restart_engine(&mut self) {
         let config = self.data_config();
         let store = Arc::new(Store::open(&config.db_path()).unwrap());
-        self.engine = Arc::new(Engine::new(config, self.colab.clone(), store, self.notifier.clone()));
+        let elapsed_reader = self.vm.fake_elapsed.clone();
+        self.engine = Arc::new(
+            Engine::new(config, self.colab.clone(), store, self.notifier.clone())
+                .with_delivery_elapsed_source(Arc::new(move || *elapsed_reader.lock().unwrap())),
+        );
     }
 
     fn launch_with_artifacts(&self, artifacts: Value) -> Result<Value, ToolError> {
@@ -271,11 +276,13 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
 
     let scratch = dir.path.join("vm");
     std::fs::create_dir_all(&scratch).unwrap();
+    let fake_elapsed = Arc::new(Mutex::new(0.0_f64));
     let vm = Arc::new(VmControls {
         upload_attempts: AtomicUsize::new(0),
         fail_uploads: AtomicBool::new(false),
         config_job: Mutex::new(Some(RELAY_JOB.to_string())),
-        upload_delay_ms: AtomicU64::new(0),
+        upload_advances_clock_secs: AtomicU64::new(0),
+        fake_elapsed: fake_elapsed.clone(),
         panic_on_upload: AtomicBool::new(false),
         gate: Mutex::new(None),
     });
@@ -293,9 +300,9 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
                 if let Some(gate) = gate {
                     gate.enter_and_wait_for_release();
                 }
-                let delay = controls.upload_delay_ms.load(Ordering::SeqCst);
-                if delay > 0 {
-                    std::thread::sleep(Duration::from_millis(delay));
+                let advance = controls.upload_advances_clock_secs.load(Ordering::SeqCst);
+                if advance > 0 {
+                    *controls.fake_elapsed.lock().unwrap() += advance as f64;
                 }
                 if controls.fail_uploads.load(Ordering::SeqCst) {
                     let payload = json!({"ok": false, "error": "network unreachable from the VM"});
@@ -307,7 +314,11 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
         });
         colab.with(|state| state.exec_hook = Some(hook));
     }
-    let engine = Arc::new(Engine::new(config, colab.clone(), store, notifier.clone()));
+    let elapsed_reader = fake_elapsed.clone();
+    let engine = Arc::new(
+        Engine::new(config, colab.clone(), store, notifier.clone())
+            .with_delivery_elapsed_source(Arc::new(move || *elapsed_reader.lock().unwrap())),
+    );
     let output_dir = dir.path.join("vm-out");
     std::fs::create_dir_all(&output_dir).unwrap();
     Fixture { relay, engine, colab, notifier, dir, output_dir, vm, worker, token }
@@ -458,7 +469,7 @@ fn retries_are_bounded_to_three_with_backoff_and_then_release_the_gpu() {
         }
     }
     for (wait, base) in backoffs.iter().zip([30.0, 120.0, 480.0]) {
-        assert!(*wait >= base && *wait < base + 5.0, "backoff {wait} must be {base} plus the time the step really took");
+        assert_eq!(*wait, base);
     }
     assert_eq!(fixture.upload_attempts(), 4, "one attempt plus three retries");
     let exhausted = fixture.delivery_state(&job_id);
@@ -770,17 +781,17 @@ fn one_relay_job_cannot_serve_two_deliveries_at_once() {
 fn a_slow_failing_step_does_not_collapse_the_retry_backoff() {
     let fixture = fixture(|_| {});
     fixture.vm.fail_uploads.store(true, Ordering::SeqCst);
-    fixture.vm.upload_delay_ms.store(1100, Ordering::SeqCst);
+    fixture.vm.upload_advances_clock_secs.store(600, Ordering::SeqCst);
     fixture.write_outputs(&[("model.bin", "weights")]);
     let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
 
     let clock = finish_at + 1.0;
     fixture.engine.process_deliveries_at(clock).unwrap();
     let retry_at = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap().failure.unwrap().next_attempt_at.unwrap();
-    assert!(
-        retry_at - clock >= 31.0,
-        "the 30 s backoff starts when the step fails, after the 1.1 s the step took: got {}",
-        retry_at - clock
+    assert_eq!(
+        retry_at,
+        clock + 600.0 + 30.0,
+        "the 30 s backoff starts when the step fails, after the 600 s the step took"
     );
     fixture.relay.shutdown();
 }

@@ -158,6 +158,7 @@ pub struct Engine {
     queue_processor_active: AtomicBool,
     pub(crate) delivery_inflight: Arc<Mutex<HashSet<String>>>,
     pub(crate) relay_reconcile_at: Mutex<f64>,
+    pub(crate) delivery_elapsed_source: crate::delivery::ElapsedSource,
     artifact_launch_lock: Mutex<()>,
     journal_write_failures: AtomicU64,
 }
@@ -233,9 +234,15 @@ impl Engine {
             queue_processor_active: AtomicBool::new(false),
             delivery_inflight: Arc::new(Mutex::new(HashSet::new())),
             relay_reconcile_at: Mutex::new(0.0),
+            delivery_elapsed_source: crate::delivery::real_elapsed_source(),
             artifact_launch_lock: Mutex::new(()),
             journal_write_failures: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_delivery_elapsed_source(mut self, source: crate::delivery::ElapsedSource) -> Engine {
+        self.delivery_elapsed_source = source;
+        self
     }
 
     pub fn journal_write_failures(&self) -> u64 {

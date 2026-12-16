@@ -514,18 +514,26 @@ impl DeliveryProgress {
     }
 }
 
+pub type ElapsedSource = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+pub fn real_elapsed_source() -> ElapsedSource {
+    let origin = Instant::now();
+    Arc::new(move || origin.elapsed().as_secs_f64())
+}
+
 struct DeliveryClock {
     base: f64,
-    started: Instant,
+    elapsed_source: ElapsedSource,
+    elapsed_at_start: f64,
 }
 
 impl DeliveryClock {
-    fn starting_at(base: f64) -> DeliveryClock {
-        DeliveryClock { base, started: Instant::now() }
+    fn starting_at(base: f64, elapsed_source: &ElapsedSource) -> DeliveryClock {
+        DeliveryClock { base, elapsed_source: Arc::clone(elapsed_source), elapsed_at_start: elapsed_source() }
     }
 
     fn now(&self) -> f64 {
-        self.base + self.started.elapsed().as_secs_f64()
+        self.base + ((self.elapsed_source)() - self.elapsed_at_start)
     }
 }
 
@@ -603,7 +611,7 @@ impl Engine {
     }
 
     pub fn process_deliveries_at(&self, now: f64) -> ToolResult<usize> {
-        let clock = DeliveryClock::starting_at(now);
+        let clock = DeliveryClock::starting_at(now, &self.delivery_elapsed_source);
         let housekeeping_changed = self.deliveries_housekeeping(now)?;
         let mut processed = 0;
         for delivery in self.store.due_deliveries(now)? {
@@ -634,7 +642,7 @@ impl Engine {
             let engine = Arc::clone(self);
             std::thread::spawn(move || {
                 let _claim = claim;
-                let clock = DeliveryClock::starting_at(now_ts());
+                let clock = DeliveryClock::starting_at(now_ts(), &engine.delivery_elapsed_source);
                 match engine.run_claimed_delivery(delivery, &clock) {
                     Ok(progress) if progress.changed_state() => {
                         engine.waker.wake();
