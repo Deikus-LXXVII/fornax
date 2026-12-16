@@ -14,8 +14,10 @@ use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const ADMIN_TOKEN: &str = "delivery-test-admin-token";
 const RELAY_JOB: &str = "run-1";
@@ -47,6 +49,50 @@ case "$cmd" in
 esac
 "#;
 
+struct UploadGate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl UploadGate {
+    fn new() -> Arc<UploadGate> {
+        Arc::new(UploadGate { state: Mutex::new((false, false)), changed: Condvar::new() })
+    }
+
+    fn enter_and_wait_for_release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn wait_until_entered(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "the upload never started");
+            state = self.changed.wait_timeout(state, remaining).unwrap().0;
+        }
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+struct VmControls {
+    upload_attempts: AtomicUsize,
+    fail_uploads: AtomicBool,
+    config_job: Mutex<Option<String>>,
+    upload_delay_ms: AtomicU64,
+    panic_on_upload: AtomicBool,
+    gate: Mutex<Option<Arc<UploadGate>>>,
+}
+
 struct Fixture {
     relay: RunningRelay,
     engine: Arc<Engine>,
@@ -54,9 +100,9 @@ struct Fixture {
     notifier: Arc<FakeNotifier>,
     dir: TempDir,
     output_dir: PathBuf,
-    upload_attempts: Arc<AtomicUsize>,
-    fail_uploads: Arc<AtomicBool>,
-    vm_ready: Arc<AtomicBool>,
+    vm: Arc<VmControls>,
+    worker: SocketAddr,
+    token: String,
 }
 
 impl Fixture {
@@ -127,19 +173,54 @@ impl Fixture {
         self.dir.path.join("drive/Colab-Jobs/p/run-1").join(relative)
     }
 
+    fn admin(&self) -> RelayClient {
+        RelayClient::new(&self.engine.cfg.relay_admin_url, ADMIN_TOKEN).unwrap()
+    }
+
+    fn upload_attempts(&self) -> usize {
+        self.vm.upload_attempts.load(Ordering::SeqCst)
+    }
+
+    fn run_upload_on_vm_directly(&self, job_id: &str) {
+        let delivery = self.engine.store.get_delivery(job_id).unwrap().unwrap();
+        let report = run_vm_script(
+            &fornax::delivery::build_upload_script(&delivery.spec),
+            &self.dir.path.join("vm"),
+            self.worker,
+            &self.token,
+            Some(RELAY_JOB),
+        );
+        assert!(report.stdout.contains("\"ok\": true"), "{}{}", report.stdout, report.stderr);
+    }
+
+    fn wait_until_settled(&self, job_id: &str) {
+        for _ in 0..200 {
+            if self.engine.store.get_delivery(job_id).unwrap().unwrap().is_settled() {
+                return;
+            }
+            self.engine.delivery_waker.wait(Duration::from_millis(100));
+        }
+        panic!("delivery {job_id} did not settle");
+    }
+
     fn session_stopped(&self) -> bool {
         self.colab.with(|state| state.stopped.contains(&SESSION.to_string()))
     }
 }
 
-fn run_vm_script(script: &str, scratch: &std::path::Path, worker: std::net::SocketAddr, token: &str) -> CommandResult {
+fn run_vm_script(script: &str, scratch: &std::path::Path, worker: SocketAddr, token: &str, config_job: Option<&str>) -> CommandResult {
     let helper_path = scratch.join("fornax_transfer.py");
     let config_path = scratch.join("relay.json");
-    std::fs::write(
-        &config_path,
-        json!({"url": format!("http://{worker}"), "token": token, "job_id": RELAY_JOB}).to_string(),
-    )
-    .unwrap();
+    match config_job {
+        Some(job_id) => std::fs::write(
+            &config_path,
+            json!({"url": format!("http://{worker}"), "token": token, "job_id": job_id}).to_string(),
+        )
+        .unwrap(),
+        None => {
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
     let rewritten = script
         .replace("/content/fornax_transfer.py", helper_path.to_str().unwrap())
         .replace("/dev/shm/.fornax_relay.json", config_path.to_str().unwrap());
@@ -190,24 +271,37 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
 
     let scratch = dir.path.join("vm");
     std::fs::create_dir_all(&scratch).unwrap();
-    let upload_attempts = Arc::new(AtomicUsize::new(0));
-    let fail_uploads = Arc::new(AtomicBool::new(false));
-    let vm_ready = Arc::new(AtomicBool::new(true));
+    let vm = Arc::new(VmControls {
+        upload_attempts: AtomicUsize::new(0),
+        fail_uploads: AtomicBool::new(false),
+        config_job: Mutex::new(Some(RELAY_JOB.to_string())),
+        upload_delay_ms: AtomicU64::new(0),
+        panic_on_upload: AtomicBool::new(false),
+        gate: Mutex::new(None),
+    });
     {
-        let (attempts, failing, ready) = (upload_attempts.clone(), fail_uploads.clone(), vm_ready.clone());
+        let (controls, hook_token) = (vm.clone(), token.clone());
         let hook: ExecHook = Arc::new(move |_session: &str, code: &str| {
+            let config_job = controls.config_job.lock().unwrap().clone();
             if code.contains(&format!("\"{RELAY_READY_MARKER}\"")) {
-                let ok = ready.load(Ordering::SeqCst);
-                let payload = json!({"ready": ok, "reason": if ok { "" } else { "relay config is missing on the VM" }});
-                return Some(CommandResult { returncode: 0, stdout: format!("{RELAY_READY_MARKER}{payload}\n"), stderr: String::new() });
+                return Some(run_vm_script(code, &scratch, worker, &hook_token, config_job.as_deref()));
             }
             if code.contains(&format!("\"{DELIVERY_MARKER}\"")) {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                if failing.load(Ordering::SeqCst) {
+                controls.upload_attempts.fetch_add(1, Ordering::SeqCst);
+                assert!(!controls.panic_on_upload.swap(false, Ordering::SeqCst), "simulated crash inside the upload step");
+                let gate = controls.gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.enter_and_wait_for_release();
+                }
+                let delay = controls.upload_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                if controls.fail_uploads.load(Ordering::SeqCst) {
                     let payload = json!({"ok": false, "error": "network unreachable from the VM"});
                     return Some(CommandResult { returncode: 0, stdout: format!("{DELIVERY_MARKER}{payload}\n"), stderr: String::new() });
                 }
-                return Some(run_vm_script(code, &scratch, worker, &token));
+                return Some(run_vm_script(code, &scratch, worker, &hook_token, config_job.as_deref()));
             }
             None
         });
@@ -216,7 +310,7 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
     let engine = Arc::new(Engine::new(config, colab.clone(), store, notifier.clone()));
     let output_dir = dir.path.join("vm-out");
     std::fs::create_dir_all(&output_dir).unwrap();
-    Fixture { relay, engine, colab, notifier, dir, output_dir, upload_attempts, fail_uploads, vm_ready }
+    Fixture { relay, engine, colab, notifier, dir, output_dir, vm, worker, token }
 }
 
 fn launch_and_finish(fixture: &Fixture, required: Value) -> (String, f64) {
@@ -250,7 +344,7 @@ fn happy_path_reaches_cleanup_completed_and_releases_the_gpu_before_drive_sync()
     assert_eq!(std::fs::read(fixture.drive_file("model.bin")).unwrap(), b"weights");
     assert_eq!(std::fs::read(fixture.drive_file("logs/train.txt")).unwrap(), b"loss 0.1");
     assert!(!fixture.relay_job_dir().exists(), "relay copy is removed only after hash verification");
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.upload_attempts(), 1);
 
     let stopped = fixture.engine.poll_at(finish_at + 5001.0).unwrap();
     assert_eq!(stopped["auto_stopped"], json!([SESSION]));
@@ -313,7 +407,7 @@ fn gpu_stops_once_the_upload_is_safe_even_while_drive_sync_keeps_failing_then_re
     assert_eq!(state["failed"]["step"], "synced_to_drive");
     assert_eq!(state["failed"]["retries"], 0);
     assert_eq!(state["failed"]["retries_exhausted"], json!(false));
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.upload_attempts(), 1);
 
     assert_eq!(
         fixture.engine.poll_at(finish_at + 500.0).unwrap()["auto_stopped"],
@@ -328,7 +422,7 @@ fn gpu_stops_once_the_upload_is_safe_even_while_drive_sync_keeps_failing_then_re
     assert_eq!(fixture.engine.process_deliveries_at(resumed_at).unwrap(), 1);
     let state = fixture.delivery_state(&job_id);
     assert_eq!(state["state"], "cleanup_completed", "{state}");
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 1, "only the failed step is retried, never the upload");
+    assert_eq!(fixture.upload_attempts(), 1, "only the failed step is retried, never the upload");
     assert_eq!(std::fs::read(fixture.drive_file("model.bin")).unwrap(), b"weights");
     assert!(!fixture.relay_job_dir().exists());
     fixture.relay.shutdown();
@@ -337,7 +431,7 @@ fn gpu_stops_once_the_upload_is_safe_even_while_drive_sync_keeps_failing_then_re
 #[test]
 fn retries_are_bounded_to_three_with_backoff_and_then_release_the_gpu() {
     let fixture = fixture(|_| {});
-    fixture.fail_uploads.store(true, Ordering::SeqCst);
+    fixture.vm.fail_uploads.store(true, Ordering::SeqCst);
     fixture.write_outputs(&[("model.bin", "weights")]);
     let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
 
@@ -363,12 +457,14 @@ fn retries_are_bounded_to_three_with_backoff_and_then_release_the_gpu() {
             clock += wait;
         }
     }
-    assert_eq!(backoffs, vec![30.0, 120.0, 480.0]);
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 4, "one attempt plus three retries");
+    for (wait, base) in backoffs.iter().zip([30.0, 120.0, 480.0]) {
+        assert!(*wait >= base && *wait < base + 5.0, "backoff {wait} must be {base} plus the time the step really took");
+    }
+    assert_eq!(fixture.upload_attempts(), 4, "one attempt plus three retries");
     let exhausted = fixture.delivery_state(&job_id);
     assert_eq!(exhausted["failed"]["retries_exhausted"], json!(true));
     assert_eq!(fixture.engine.process_deliveries_at(clock + 100_000.0).unwrap(), 0);
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(fixture.upload_attempts(), 4);
     assert_eq!(fixture.engine.poll_at(clock + 1.0).unwrap()["auto_stopped"], json!([SESSION]));
     fixture.relay.shutdown();
 }
@@ -433,7 +529,7 @@ fn launch_validates_artifacts_and_requires_a_staged_relay_before_starting_the_jo
         let error = fixture.launch_with_artifacts(bad.clone()).unwrap_err();
         assert!(matches!(error, ToolError::Validation(_)), "{bad}");
     }
-    fixture.vm_ready.store(false, Ordering::SeqCst);
+    *fixture.vm.config_job.lock().unwrap() = None;
     let not_ready = fixture.launch_with_artifacts(fixture.standard_artifacts(json!([]))).unwrap_err();
     match not_ready {
         ToolError::Validation(error) => assert_eq!(error.code, "artifacts_relay_not_ready"),
@@ -447,16 +543,26 @@ fn launch_validates_artifacts_and_requires_a_staged_relay_before_starting_the_jo
 }
 
 #[test]
-fn default_relay_job_id_is_the_fornax_job_id_and_lost_session_fails_delivery_permanently() {
+fn relay_job_id_is_required_and_a_lost_session_fails_delivery_permanently() {
     let fixture = fixture(|_| {});
-    let launched = call_tool(
+    let omitted = call_tool(
         &fixture.engine,
         "fornax_launch_job",
         &json!({"session": SESSION, "name": "train", "command": "python train.py", "artifacts": {"output_dir": "/content/out", "drive_dest": "x"}}),
     )
-    .unwrap();
+    .unwrap_err();
+    match omitted {
+        ToolError::Validation(error) => {
+            assert_eq!(error.code, "invalid_parameter_value");
+            assert!(error.message.contains("relay_job_id"), "{}", error.message);
+        }
+        other => panic!("expected a validation error naming relay_job_id, got {other:?}"),
+    }
+    assert!(fixture.engine.store.list_jobs("").unwrap().is_empty());
+
+    let launched = fixture.launch_with_artifacts(fixture.standard_artifacts(json!([]))).unwrap();
     let job_id = launched["job"]["job_id"].as_str().unwrap().to_string();
-    assert_eq!(launched["artifacts"]["relay_job_id"], json!(job_id));
+    assert_eq!(launched["artifacts"]["relay_job_id"], json!(RELAY_JOB));
     assert_eq!(launched["artifacts"]["sync_on_finish"], json!(true));
 
     fixture.colab.with(|state| state.sessions.clear());
@@ -474,7 +580,7 @@ fn default_relay_job_id_is_the_fornax_job_id_and_lost_session_fails_delivery_per
 fn delivery_transitions_are_idempotent_and_failures_count_per_step() {
     let fixture = fixture(|_| {});
     let store = &fixture.engine.store;
-    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"output_dir": "/o", "drive_dest": "d"}), "job-x").unwrap();
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"relay_job_id": "relay-x", "output_dir": "/o", "drive_dest": "d"})).unwrap();
     store.create_delivery("job-x", &spec, 1.0).unwrap();
     store.create_delivery("job-x", &spec, 2.0).unwrap();
     assert_eq!(store.list_deliveries().unwrap().len(), 1);
@@ -509,7 +615,7 @@ fn daemon_style_spawn_runs_deliveries_off_thread_and_skips_ones_already_in_fligh
     }
     let state = fixture.delivery_state(&job_id);
     assert_eq!(state["state"], "cleanup_completed", "{state}");
-    assert_eq!(fixture.upload_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.upload_attempts(), 1);
     assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 2.0).unwrap(), 0, "a finished delivery is not started again");
     fixture.relay.shutdown();
 }
@@ -531,4 +637,392 @@ fn relay_expiry_uses_the_relay_purge_time_not_the_token_expiry() {
     let overview = call_tool(&fixture.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
     assert!(overview.get("attention").is_none(), "{overview}");
     fixture.relay.shutdown();
+}
+
+fn launch_running_job(fixture: &Fixture, artifacts: Value) -> (String, f64) {
+    let launched = fixture.launch_with_artifacts(artifacts).unwrap();
+    (launched["job"]["job_id"].as_str().unwrap().to_string(), launched["job"]["created_at"].as_f64().unwrap())
+}
+
+fn assert_error_code(result: Result<Value, ToolError>, code: &str) -> String {
+    match result {
+        Err(ToolError::Validation(error)) => {
+            assert_eq!(error.code, code, "{}", error.message);
+            error.message.clone()
+        }
+        other => panic!("expected {code}, got {other:?}"),
+    }
+}
+
+#[test]
+fn running_jobs_are_not_due_so_the_delivery_loop_stays_idle() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, created) = launch_running_job(&fixture, fixture.standard_artifacts(json!(["model.bin"])));
+
+    let mut started = 0;
+    for step in 0..2000 {
+        started += fixture.engine.spawn_due_deliveries(created + f64::from(step)).unwrap();
+    }
+    assert_eq!(started, 0, "no delivery thread may start while the job still runs");
+    assert_eq!(fixture.engine.process_deliveries_at(created + 5.0).unwrap(), 0);
+    let waiting_since = Instant::now();
+    fixture.engine.delivery_waker.wait(Duration::from_millis(300));
+    assert!(
+        waiting_since.elapsed() >= Duration::from_millis(250),
+        "the delivery loop must not be woken by deliveries it could not advance"
+    );
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "pending");
+    assert_eq!(fixture.upload_attempts(), 0);
+
+    let finish_at = fixture.finish_job(&job_id, created);
+    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
+    fixture.wait_until_settled(&job_id);
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_delivery_without_a_job_row_is_failed_once_and_then_left_alone() {
+    let fixture = fixture(|_| {});
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"relay_job_id": "relay-x", "output_dir": "/o", "drive_dest": "d"})).unwrap();
+    fixture.engine.store.create_delivery("ghost-job", &spec, 1.0).unwrap();
+
+    for round in 0..50 {
+        assert_eq!(fixture.engine.spawn_due_deliveries(100.0 + f64::from(round)).unwrap(), 0);
+    }
+    assert_eq!(fixture.engine.process_deliveries_at(500.0).unwrap(), 0);
+    let delivery = fixture.engine.store.get_delivery("ghost-job").unwrap().unwrap();
+    let failure = delivery.failure.clone().expect("an orphan delivery is marked failed");
+    assert!(failure.exhausted(), "an orphan is never retried");
+    assert_eq!(failure.failures, 1, "the orphan is failed exactly once");
+    assert!(failure.error.contains("job record"), "{}", failure.error);
+    assert!(delivery.is_settled());
+
+    fixture.engine.process_deliveries_at(900.0).unwrap();
+    let again = fixture.engine.store.get_delivery("ghost-job").unwrap().unwrap();
+    assert_eq!(again.updated_at, delivery.updated_at, "a settled orphan is not rewritten");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn launch_rejects_a_relay_job_that_is_missing_revoked_or_about_to_expire() {
+    let fixture = fixture(|_| {});
+    fixture.admin().stage("short-run", &json!({"ttl_sec": 300})).unwrap();
+
+    let mut ghost = fixture.standard_artifacts(json!([]));
+    ghost["relay_job_id"] = json!("ghost-run");
+    let message = assert_error_code(fixture.launch_with_artifacts(ghost), "artifacts_relay_not_ready");
+    assert!(message.contains("does not exist"), "{message}");
+
+    let mut short = fixture.standard_artifacts(json!([]));
+    short["relay_job_id"] = json!("short-run");
+    let message = assert_error_code(fixture.launch_with_artifacts(short), "artifacts_relay_not_ready");
+    assert!(message.contains("minimum"), "{message}");
+
+    fixture.admin().revoke(RELAY_JOB).unwrap();
+    let message = assert_error_code(fixture.launch_with_artifacts(fixture.standard_artifacts(json!([]))), "artifacts_relay_not_ready");
+    assert!(message.contains("revoked"), "{message}");
+    assert!(fixture.engine.store.list_jobs("").unwrap().is_empty());
+    assert!(fixture.engine.store.list_deliveries().unwrap().is_empty());
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn the_vm_relay_config_must_belong_to_the_relay_job_the_launch_names() {
+    let fixture = fixture(|_| {});
+    fixture.admin().stage("other-run", &json!({})).unwrap();
+    let mut foreign = fixture.standard_artifacts(json!([]));
+    foreign["relay_job_id"] = json!("other-run");
+    let message = assert_error_code(fixture.launch_with_artifacts(foreign), "artifacts_relay_not_ready");
+    assert!(message.contains("another relay job"), "{message}");
+    *fixture.vm.config_job.lock().unwrap() = None;
+    let message = assert_error_code(fixture.launch_with_artifacts(fixture.standard_artifacts(json!([]))), "artifacts_relay_not_ready");
+    assert!(message.contains("missing"), "{message}");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn one_relay_job_cannot_serve_two_deliveries_at_once() {
+    let fixture = fixture(|config| config.retention_sec = 3600);
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let mut keep_on_relay = fixture.standard_artifacts(json!(["model.bin"]));
+    keep_on_relay["sync_on_finish"] = json!(false);
+    keep_on_relay.as_object_mut().unwrap().remove("drive_dest");
+    let (job_id, created) = launch_running_job(&fixture, keep_on_relay.clone());
+
+    let message = assert_error_code(fixture.launch_with_artifacts(keep_on_relay.clone()), "artifacts_relay_job_in_use");
+    assert!(message.contains(&job_id), "{message}");
+    assert_eq!(fixture.engine.store.list_jobs("").unwrap().len(), 1, "the rejected launch created no job");
+
+    let finish_at = fixture.finish_job(&job_id, created);
+    fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap();
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "manifest_verified");
+    assert_error_code(fixture.launch_with_artifacts(keep_on_relay.clone()), "artifacts_relay_job_in_use");
+
+    fixture.admin().delete(RELAY_JOB).unwrap();
+    fixture.engine.process_deliveries_at(finish_at + 400.0).unwrap();
+    assert_error_code(fixture.launch_with_artifacts(keep_on_relay), "artifacts_relay_not_ready");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_slow_failing_step_does_not_collapse_the_retry_backoff() {
+    let fixture = fixture(|_| {});
+    fixture.vm.fail_uploads.store(true, Ordering::SeqCst);
+    fixture.vm.upload_delay_ms.store(1100, Ordering::SeqCst);
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+
+    let clock = finish_at + 1.0;
+    fixture.engine.process_deliveries_at(clock).unwrap();
+    let retry_at = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap().failure.unwrap().next_attempt_at.unwrap();
+    assert!(
+        retry_at - clock >= 31.0,
+        "the 30 s backoff starts when the step fails, after the 1.1 s the step took: got {}",
+        retry_at - clock
+    );
+    fixture.relay.shutdown();
+}
+
+fn assert_permanent_upload_failure(fixture: &Fixture, job_id: &str, finish_at: f64, expected_error: &str) {
+    fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap();
+    let state = fixture.delivery_state(job_id);
+    assert_eq!(state["state"], "failed", "{state}");
+    assert_eq!(state["failed"]["step"], "uploaded_to_relay");
+    assert_eq!(state["failed"]["retries_exhausted"], json!(true), "{state}");
+    assert_eq!(state["failed"]["retries"], 0);
+    assert!(state["failed"]["error"].as_str().unwrap().contains(expected_error), "{state}");
+    assert_eq!(fixture.upload_attempts(), 1, "a permanent failure is not retried");
+    assert_eq!(fixture.engine.process_deliveries_at(finish_at + 100_000.0).unwrap(), 0);
+    assert_eq!(fixture.upload_attempts(), 1);
+    assert_eq!(
+        fixture.engine.poll_at(finish_at + 421.0).unwrap()["auto_stopped"],
+        json!([SESSION]),
+        "the GPU is released as soon as the failure is final"
+    );
+}
+
+#[test]
+fn a_missing_output_dir_is_a_permanent_upload_failure_that_releases_the_gpu() {
+    let fixture = fixture(|_| {});
+    let mut artifacts = fixture.standard_artifacts(json!([]));
+    artifacts["output_dir"] = json!("/definitely/not/a/fornax/output/dir");
+    let (job_id, created) = launch_running_job(&fixture, artifacts);
+    let finish_at = fixture.finish_job(&job_id, created);
+    assert_permanent_upload_failure(&fixture, &job_id, finish_at, "output_dir does not exist");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_rejected_relay_token_is_a_permanent_upload_failure_that_releases_the_gpu() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.admin().revoke(RELAY_JOB).unwrap();
+    assert_permanent_upload_failure(&fixture, &job_id, finish_at, "401");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_foreign_relay_config_on_the_vm_is_a_permanent_upload_failure_that_releases_the_gpu() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    *fixture.vm.config_job.lock().unwrap() = Some("another-run".to_string());
+    assert_permanent_upload_failure(&fixture, &job_id, finish_at, "another relay job");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_settled_delivery_leaves_attention_once_its_relay_copy_was_deleted_by_hand() {
+    let fixture = fixture(|config| config.retention_sec = 3600);
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let mut artifacts = fixture.standard_artifacts(json!(["model.bin"]));
+    artifacts["sync_on_finish"] = json!(false);
+    artifacts.as_object_mut().unwrap().remove("drive_dest");
+    let (job_id, created) = launch_running_job(&fixture, artifacts);
+    let finish_at = fixture.finish_job(&job_id, created);
+    fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap();
+    let overview = call_tool(&fixture.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert_eq!(overview["attention"][0]["why"], "relay_expiring");
+
+    fixture.admin().delete(RELAY_JOB).unwrap();
+    fixture.engine.process_deliveries_at(finish_at + 400.0).unwrap();
+    let overview = call_tool(&fixture.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert!(overview.get("attention").is_none(), "{overview}");
+    let state = fixture.delivery_state(&job_id);
+    assert_eq!(state["relay_copy_gone"], json!(true), "{state}");
+    assert!(state.get("relay_expires_in_sec").is_none());
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_size_only_delivery_leaves_attention_once_the_relay_purge_time_has_passed() {
+    let fixture = fixture(|config| config.retention_sec = 3600);
+    fixture.rclone_flag("hash-unavailable-exit0", true);
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap();
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "synced_to_drive");
+    let overview = call_tool(&fixture.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert_eq!(overview["attention"][0]["why"], "relay_expiring");
+
+    let purge_at = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap().relay_purge_at.unwrap();
+    fixture.engine.process_deliveries_at(purge_at + 10.0).unwrap();
+    let overview = call_tool(&fixture.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert!(overview.get("attention").is_none(), "{overview}");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn the_vm_hold_ends_two_hours_after_the_job_even_if_the_upload_never_ran() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    assert_eq!(fixture.engine.poll_at(finish_at + 7199.0).unwrap()["auto_stopped"], json!([]));
+    assert!(!fixture.session_stopped());
+    assert_eq!(fixture.engine.poll_at(finish_at + 7201.0).unwrap()["auto_stopped"], json!([SESSION]));
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "pending", "the hold limit never touches the delivery itself");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_failed_job_still_delivers_its_outputs() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "partial weights"), ("logs/train.txt", "oom at step 9")]);
+    let (job_id, created) = launch_running_job(&fixture, fixture.standard_artifacts(json!(["logs/*.txt"])));
+    let failed_at = created + 30.0;
+    let mut payload = gpu_probe(90.0, 60_000.0, 81_920.0, 40.0, json!({}));
+    payload["jobs"] = json!({
+        job_id.as_str(): job_probe(false, &[format!("__FORNAX_START__:{job_id}"), format!("__FORNAX_FAILED__:{job_id}:1")]),
+    });
+    fixture.colab.set_probe(SESSION, payload);
+    fixture.engine.poll_at(failed_at).unwrap();
+    assert_eq!(fixture.engine.store.get_job(&job_id).unwrap().unwrap().status, "failed");
+
+    fixture.engine.process_deliveries_at(failed_at + 1.0).unwrap();
+    let state = fixture.delivery_state(&job_id);
+    assert_eq!(state["state"], "cleanup_completed", "{state}");
+    assert_eq!(state["job_outcome"], "failed");
+    assert_eq!(std::fs::read(fixture.drive_file("logs/train.txt")).unwrap(), b"oom at step 9");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_restart_resumes_from_every_intermediate_state_without_repeating_finished_steps() {
+    let cases = [
+        (Stage::TrainingCompleted, false),
+        (Stage::UploadedToRelay, false),
+        (Stage::ManifestVerified, false),
+        (Stage::SyncedToDrive, false),
+        (Stage::DriveHashVerified, false),
+        (Stage::DriveHashVerified, true),
+    ];
+    for (reached, relay_deleted_meanwhile) in cases {
+        let mut fixture = fixture(|_| {});
+        fixture.write_outputs(&[("model.bin", "weights"), ("logs/train.txt", "loss 0.1")]);
+        let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+        let store = fixture.engine.store.clone();
+        let spec = store.get_delivery(&job_id).unwrap().unwrap().spec;
+        let advance = |from: Stage, to: Stage| assert!(store.advance_delivery(&job_id, from, to, finish_at).unwrap());
+
+        store.set_delivery_outcome(&job_id, "completed").unwrap();
+        advance(Stage::Pending, Stage::TrainingCompleted);
+        if reached >= Stage::UploadedToRelay {
+            fixture.run_upload_on_vm_directly(&job_id);
+            advance(Stage::TrainingCompleted, Stage::UploadedToRelay);
+        }
+        if reached >= Stage::ManifestVerified {
+            advance(Stage::UploadedToRelay, Stage::ManifestVerified);
+        }
+        if reached >= Stage::SyncedToDrive {
+            let report = fixture.admin().sync_drive(RELAY_JOB, &json!({"drive_dest": spec.drive_dest, "cleanup": false})).unwrap();
+            assert_eq!(report["verification"], "hash");
+            store.set_delivery_verification(&job_id, "hash", &[]).unwrap();
+            advance(Stage::ManifestVerified, Stage::SyncedToDrive);
+        }
+        if reached >= Stage::DriveHashVerified {
+            advance(Stage::SyncedToDrive, Stage::DriveHashVerified);
+        }
+        if relay_deleted_meanwhile {
+            fixture.admin().delete(RELAY_JOB).unwrap();
+        }
+
+        fixture.restart_engine();
+        fixture.engine.process_deliveries_at(finish_at + 2.0).unwrap();
+        let state = fixture.delivery_state(&job_id);
+        let label = format!("resumed from {} (relay deleted meanwhile: {relay_deleted_meanwhile})", reached.as_str());
+        assert_eq!(state["state"], "cleanup_completed", "{label}: {state}");
+        assert_eq!(fixture.upload_attempts(), usize::from(reached < Stage::UploadedToRelay), "{label}");
+        assert!(!fixture.relay_job_dir().exists(), "{label}");
+        if reached >= Stage::SyncedToDrive || reached < Stage::UploadedToRelay || !relay_deleted_meanwhile {
+            assert_eq!(std::fs::read(fixture.drive_file("model.bin")).unwrap(), b"weights", "{label}");
+        }
+        fixture.relay.shutdown();
+    }
+}
+
+#[test]
+fn a_delivery_already_running_is_not_started_twice() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    let gate = UploadGate::new();
+    *fixture.vm.gate.lock().unwrap() = Some(gate.clone());
+
+    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
+    gate.wait_until_entered();
+    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 2.0).unwrap(), 0, "the in-flight delivery is skipped");
+    assert_eq!(fixture.engine.process_deliveries_at(finish_at + 3.0).unwrap(), 0, "so is a synchronous pass");
+    gate.release();
+    fixture.wait_until_settled(&job_id);
+    assert_eq!(fixture.upload_attempts(), 1);
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_panicking_delivery_thread_releases_its_claim() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.vm.panic_on_upload.store(true, Ordering::SeqCst);
+    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
+
+    let mut restarted = 0;
+    for _ in 0..100 {
+        restarted = fixture.engine.spawn_due_deliveries(finish_at + 2.0).unwrap();
+        if restarted > 0 {
+            break;
+        }
+        fixture.engine.delivery_waker.wait(Duration::from_millis(50));
+    }
+    assert_eq!(restarted, 1, "the claim of the crashed thread must be released");
+    fixture.wait_until_settled(&job_id);
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn job_and_delivery_rows_are_written_in_one_transaction() {
+    let store = Store::open_in_memory().unwrap();
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"relay_job_id": "relay-x", "output_dir": "/o", "drive_dest": "d"})).unwrap();
+    let new_job = || fornax::store::NewJob {
+        job_id: Some("job-tx".to_string()),
+        name: "train".to_string(),
+        session_name: SESSION.to_string(),
+        command: "python train.py".to_string(),
+        progress_path: String::new(),
+        log_path: String::new(),
+        proc_pattern: String::new(),
+        done_marker: "done".to_string(),
+        auto_stop: true,
+        launcher_pid: None,
+        disable_idle_watchdog: false,
+        preflight: None,
+    };
+    store.execute_raw("drop table deliveries").unwrap();
+    assert!(store.create_job_and_clear_stop_state(new_job(), Some(&spec), 1.0).is_err());
+    assert!(store.get_job("job-tx").unwrap().is_none(), "a failed delivery insert must roll the job back");
 }

@@ -40,12 +40,21 @@ pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
 pub const WARNING_LEAD_SEC: f64 = 300.0;
 const WARNING_RETRY_COOLDOWN_SEC: f64 = 30.0;
 
+pub const AUTO_STOP_DISABLED_WARNING: &str =
+    "auto_stop=false: the VM keeps billing compute units until you call fornax_stop_session; fornax will not stop it after this job.";
 const INSIDE_VM_TRANSFER_WARNING: &str = "Running apt-get/rclone inside a Colab GPU VM can trigger server-side container termination; use fornax_relay with pure-Python HTTPS transfer instead.";
 
 static INSIDE_VM_TRANSFER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:apt-get\s+[^\n]*\brclone\b|\brclone\s+(?:copy|sync|move|ls|lsd))")
         .expect("transfer warning pattern compiles")
 });
+
+pub fn append_warning(response: &mut Value, warning: &str) {
+    match response.get_mut("warnings").and_then(Value::as_array_mut) {
+        Some(existing) => existing.push(json!(warning)),
+        None => response["warnings"] = json!([warning]),
+    }
+}
 
 pub fn warns_about_inside_vm_transfer(command: &str) -> bool {
     INSIDE_VM_TRANSFER_RE.is_match(command)
@@ -147,7 +156,9 @@ pub struct Engine {
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_poll: Mutex<Value>,
     queue_processor_active: AtomicBool,
-    pub(crate) delivery_inflight: Mutex<HashSet<String>>,
+    pub(crate) delivery_inflight: Arc<Mutex<HashSet<String>>>,
+    pub(crate) relay_reconcile_at: Mutex<f64>,
+    artifact_launch_lock: Mutex<()>,
     journal_write_failures: AtomicU64,
 }
 
@@ -220,7 +231,9 @@ impl Engine {
             session_locks: Mutex::new(HashMap::new()),
             last_poll: Mutex::new(json!({"ts": null, "result": null, "error": null})),
             queue_processor_active: AtomicBool::new(false),
-            delivery_inflight: Mutex::new(HashSet::new()),
+            delivery_inflight: Arc::new(Mutex::new(HashSet::new())),
+            relay_reconcile_at: Mutex::new(0.0),
+            artifact_launch_lock: Mutex::new(()),
             journal_write_failures: AtomicU64::new(0),
         }
     }
@@ -724,11 +737,16 @@ impl Engine {
         let clean_pattern = validate_proc_pattern(&args.proc_pattern)?;
         let session_mutex = self.session_lock(&requested_session);
         let _session_guard = session_mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _artifact_guard = args
+            .artifacts
+            .is_some()
+            .then(|| self.artifact_launch_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let clean_session = self.verify_active_session(&requested_session)?;
         let job_id = format!("job-{}", random_hex(5));
         let artifact_spec = match &args.artifacts {
             Some(raw) => {
-                let spec = ArtifactSpec::parse(raw, &job_id)?;
+                let spec = ArtifactSpec::parse(raw)?;
+                self.ensure_relay_job_unclaimed(&spec)?;
                 self.check_relay_ready_for(&clean_session, &spec)?;
                 Some(spec)
             }
@@ -763,9 +781,6 @@ impl Engine {
             Err(error) => return Err(error.into()),
         };
         let launcher_pid = parse_launcher_pid(&result.stdout);
-        if let Some(spec) = &artifact_spec {
-            self.store.create_delivery(&job_id, spec, now_ts())?;
-        }
         let created = self.store.create_job_and_clear_stop_state(
             NewJob {
                 job_id: Some(job_id.clone()),
@@ -781,17 +796,10 @@ impl Engine {
                 disable_idle_watchdog: args.disable_idle_watchdog,
                 preflight: args.preflight,
             },
+            artifact_spec.as_ref(),
             now_ts(),
         );
-        let job = match created {
-            Ok(job) => job,
-            Err(error) => {
-                if artifact_spec.is_some() {
-                    let _ = self.store.remove_delivery(&job_id);
-                }
-                return Err(error.into());
-            }
-        };
+        let job = created?;
         self.waker.wake();
         let mut response = json!({
             "launched": true,

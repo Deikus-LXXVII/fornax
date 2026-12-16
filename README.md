@@ -45,7 +45,7 @@ Prebuilt `macos-aarch64` and `linux-x86_64` binaries are attached to each GitHub
 fornax wait -s train-qwen --gpu G4 --fallback A100,L4 --max-wait 1800
 fornax launch -s train-qwen --name qwen-sft \
   --command "python train.py --out /content/out" \
-  --progress-path /content/out/progress.jsonl --auto-stop
+  --progress-path /content/out/progress.jsonl
 fornax overview
 fornax serve
 ```
@@ -131,7 +131,7 @@ Pass `artifacts` to `fornax_launch_job` and the daemon takes the job's output fi
 {"artifacts": {"relay_job_id": "run1", "output_dir": "/content/out", "required": ["model.safetensors", "logs/*.txt"], "drive_dest": "Colab-Jobs/proj/run1/results", "sync_on_finish": true}}
 ```
 
-Launch is refused unless the relay job is already staged on the session (`fornax_relay stage ... session`) and `FORNAX_RELAY_ADMIN_URL` is set, so a missing token never surfaces after hours of training. `relay_job_id` defaults to the fornax job id. `required` globs are relative to `output_dir` (`*` stays inside one directory, `**` crosses directories).
+`relay_job_id` is required. Stage that relay job on the session first (`fornax_relay stage ... session`), because the daemon cannot guess the id of a job that does not exist yet. Launch is refused when `FORNAX_RELAY_ADMIN_URL` is not set, when the relay does not know the job or has revoked it, when its token expires in less than one hour, when the VM holds the config of another relay job, or when another delivery still uses the same `relay_job_id` (unsettled, or still holding its relay copy), so a missing or foreign token never surfaces after hours of training and two deliveries never delete each other's files. `required` globs are relative to `output_dir` (`*` stays inside one directory, `**` crosses directories).
 
 The daemon stores one delivery per job in SQLite and moves it through these states. Every transition is idempotent and a daemon restart resumes from the last state reached.
 
@@ -140,15 +140,17 @@ The daemon stores one delivery per job in SQLite and moves it through these stat
 | `pending` | Job still running |
 | `training_completed` | Job exited; the VM uploads `output_dir` with `fornax_transfer.py push` (SHA-256 checked by the relay) |
 | `uploaded_to_relay` | Upload finished |
-| `manifest_verified` | Every `required` glob matched at least one uploaded file; the VM may stop now |
+| `manifest_verified` | Every `required` glob matched at least one uploaded file |
 | `synced_to_drive` | Relay copied the results to Drive |
 | `drive_hash_verified` | Drive copy matched by hash |
 | `cleanup_completed` | Relay copy deleted |
 | `failed` | `failed.step`, `failed.error`, `failed.retries`; only the failed step is retried, at most 3 times with 30 s, 120 s and 480 s backoff |
 
-An `auto_stop` VM is held until the upload attempt finishes (success or retries used up, at most 2 hours after the job ended), then stops on the next poll. Drive sync never delays the stop. A size-only Drive verification ends at `synced_to_drive` with a warning and never deletes the relay copy. A missing required file or a lost session fails at once without retries. `sync_on_finish: false` ends at `manifest_verified`.
+An `auto_stop` VM is held until the upload to the relay is safe (`uploaded_to_relay`, or a final failure, or at most 2 hours after the job ended), then stops on the next poll. Manifest check, Drive sync and cleanup run without the VM, so they never delay the stop. A size-only Drive verification ends at `synced_to_drive` with a warning and never deletes the relay copy. A missing required file, a lost session, a missing `output_dir`, a rejected relay token (HTTP 401/403/404 and the like) or a relay config of another job on the VM fail at once without retries and release the VM. Network errors, timeouts and 5xx answers retry up to three times. `sync_on_finish: false` ends at `manifest_verified`.
 
-`fornax_job_status` shows `delivery`. The `fornax_overview` `attention` list names jobs whose delivery failed or whose relay copy expires within 24 hours (`purge_at` from the relay: token expiry plus `FORNAX_RELAY_RETENTION_SEC`). Set `ttl_sec` on `stage` long enough for the whole training run, because the VM needs a live token to upload.
+`fornax_job_status` (and `fornax status --job ID`) shows `delivery`. The `fornax_overview` `attention` list names jobs whose delivery failed or whose relay copy expires within 24 hours (`purge_at` from the relay: token expiry plus `FORNAX_RELAY_RETENTION_SEC`). Once the purge time has passed, or the relay no longer knows the job (you deleted it by hand), the delivery reports `relay_copy_gone` and leaves the attention list. Set `ttl_sec` on `stage` long enough for the whole training run, because the VM needs a live token to upload.
+
+`fornax launch` defaults `auto_stop` to on and takes `--no-auto-stop` to opt out (with a warning), and `--artifacts-json '{...}'` with the same object as above. Delivery needs the daemon (`fornax serve`) to run.
 
 ## Agent integration (MCP)
 

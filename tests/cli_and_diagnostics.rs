@@ -160,6 +160,49 @@ fn cli_launch_without_daemon_falls_back_to_a_direct_launch() {
 }
 
 #[test]
+fn cli_launch_keeps_auto_stop_on_by_default_and_warns_when_it_is_switched_off() {
+    let env = cli_env();
+    let defaulted = stdout_json(&run_cli(&env, &["launch", "-s", "s1", "--name", "kept", "--command", "echo hi"]));
+    assert_eq!(defaulted["job"]["auto_stop"], json!(true));
+    assert!(defaulted.get("warnings").is_none(), "{defaulted}");
+
+    let direct = run_cli(&env, &["launch", "-s", "s1", "--name", "open", "--command", "echo hi", "--no-auto-stop"]);
+    assert!(direct.status.success(), "{}", String::from_utf8_lossy(&direct.stderr));
+    let direct = stdout_json(&direct);
+    assert_eq!(direct["job"]["auto_stop"], json!(false));
+    assert!(direct["warnings"][0].as_str().unwrap().contains("auto_stop=false"), "direct launch must warn: {direct}");
+
+    let (_engine, _colab, daemon, _state) = daemon_engine(&env, vec![live("s1", "T4")]);
+    let proxied = stdout_json(&run_cli(&env, &["launch", "-s", "s1", "--name", "open2", "--command", "echo hi", "--no-auto-stop"]));
+    assert_eq!(proxied["job"]["auto_stop"], json!(false));
+    assert!(proxied["warnings"][0].as_str().unwrap().contains("auto_stop=false"), "{proxied}");
+    daemon.stop();
+}
+
+#[test]
+fn cli_launch_artifacts_json_is_validated_and_status_job_shows_the_delivery() {
+    let env = cli_env();
+    let invalid = run_cli(&env, &["launch", "-s", "s1", "--name", "x", "--command", "y", "--artifacts-json", "{not json"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    let unconfigured = run_cli(
+        &env,
+        &["launch", "-s", "s1", "--name", "x", "--command", "y", "--artifacts-json", r#"{"relay_job_id":"r1","output_dir":"/content/out","drive_dest":"d"}"#],
+    );
+    assert_eq!(unconfigured.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unconfigured.stderr).contains("artifacts_relay_not_ready"));
+
+    let launched = stdout_json(&run_cli(&env, &["launch", "-s", "s1", "--name", "plain", "--command", "echo hi"]));
+    let job_id = launched["job"]["job_id"].as_str().unwrap().to_string();
+    let store = Store::open(&env.cfg.db_path()).unwrap();
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"relay_job_id": "r1", "output_dir": "/content/out", "drive_dest": "d"})).unwrap();
+    store.create_delivery(&job_id, &spec, fornax::util::now_ts()).unwrap();
+    drop(store);
+    let status = stdout_json(&run_cli(&env, &["status", "--job", &job_id]));
+    assert_eq!(status["delivery"]["state"], "pending", "{status}");
+    assert_eq!(status["delivery"]["artifacts"]["relay_job_id"], "r1");
+}
+
+#[test]
 fn cli_status_extend_auto_stop_wakes_the_daemon() {
     let env = cli_env();
     let launched = run_cli(&env, &["launch", "-s", "s1", "--name", "extend", "--command", "echo hi", "--auto-stop"]);

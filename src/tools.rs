@@ -1,6 +1,6 @@
 use crate::capabilities::validate_tool_arguments;
 use crate::errors::CapabilityValidationError;
-use crate::engine::{Engine, LaunchArgs};
+use crate::engine::{append_warning, Engine, LaunchArgs, AUTO_STOP_DISABLED_WARNING};
 use crate::errors::{ToolError, ToolResult};
 use crate::overview::{compact_overview, full_overview};
 use crate::relay_client::{run_action, RELAY_ACTIONS};
@@ -15,16 +15,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 pub const MAX_WAIT_SEC: i64 = 43_200;
-const AUTO_STOP_DISABLED_WARNING: &str =
-    "auto_stop=false: the VM keeps billing compute units until you call fornax_stop_session; fornax will not stop it after this job.";
-
-fn append_warning(response: &mut Value, warning: &str) {
-    match response.get_mut("warnings").and_then(Value::as_array_mut) {
-        Some(existing) => existing.push(json!(warning)),
-        None => response["warnings"] = json!([warning]),
-    }
-}
-
 pub static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tools);
 
 fn empty_schema() -> Value {
@@ -107,7 +97,7 @@ fn build_tools() -> Vec<Value> {
                     "disable_idle_watchdog": {"type": "boolean", "default": false, "description": "Strongly discouraged: turns off the 5-minute idle watchdog."},
                     "artifacts": {
                         "type": "object",
-                        "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (default: the fornax job id; must already be staged on the session), sync_on_finish (default true)}.",
+                        "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (required: a relay job already staged on this session with a token that stays valid for at least an hour, and not used by another unsettled delivery), sync_on_finish (default true)}.",
                     },
                 },
                 "required": ["session", "name", "command"],
@@ -412,13 +402,7 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
                 return Ok(json!({"jobs": summaries}));
             }
             match engine.store.get_job(&job_id)? {
-                Some(job) => {
-                    let mut payload = job.to_json(now);
-                    if let Some(delivery) = engine.store.get_delivery(&job.job_id)? {
-                        payload["delivery"] = delivery.to_json(now);
-                    }
-                    Ok(payload)
-                }
+                Some(job) => Ok(engine.job_payload_with_delivery(&job, now)?),
                 None => Ok(Value::Null),
             }
         }

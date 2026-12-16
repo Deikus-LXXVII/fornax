@@ -1,4 +1,5 @@
 use crate::colab::{LiveSession, UsageInfo};
+use crate::delivery::ArtifactSpec;
 use crate::efficiency::EfficiencyState;
 use crate::scrub::scrub_colab_output;
 use crate::telemetry::{parse_training_progress, JobProbe, VmProbe};
@@ -549,7 +550,7 @@ pub struct Store {
     db_path: PathBuf,
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> DbResult<()> {
+pub(crate) fn ensure_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> DbResult<()> {
     let mut statement = conn.prepare(&format!("pragma table_info({table})"))?;
     let existing: Vec<String> = statement
         .query_map([], |row| row.get::<_, String>(1))?
@@ -625,6 +626,9 @@ impl Store {
             ensure_column(&conn, "jobs", column, declaration)?;
         }
         conn.execute_batch(crate::delivery_store::DELIVERY_SCHEMA)?;
+        for (column, declaration) in crate::delivery_store::DELIVERY_MIGRATIONS {
+            ensure_column(&conn, "deliveries", column, declaration)?;
+        }
         Ok(())
     }
 
@@ -949,7 +953,7 @@ impl Store {
         Ok(self.get_job(&job_id)?.expect("inserted job exists"))
     }
 
-    pub fn create_job_and_clear_stop_state(&self, new_job: NewJob, now: f64) -> DbResult<Job> {
+    pub fn create_job_and_clear_stop_state(&self, new_job: NewJob, artifacts: Option<&ArtifactSpec>, now: f64) -> DbResult<Job> {
         let job_id = new_job.job_id.unwrap_or_else(|| format!("job-{}", random_hex(5)));
         let session = new_job.session_name.clone();
         {
@@ -986,6 +990,9 @@ impl Store {
                 "update sessions set auto_stop_after_ts=null, auto_stop_reason=null where name=?",
                 [session],
             )?;
+            if let Some(spec) = artifacts {
+                crate::delivery_store::insert_delivery(&tx, &job_id, spec, now)?;
+            }
             tx.commit()?;
         }
         Ok(self.get_job(&job_id)?.expect("inserted job exists"))

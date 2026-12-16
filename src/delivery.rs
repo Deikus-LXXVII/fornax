@@ -3,15 +3,21 @@ use crate::engine::Engine;
 use crate::errors::{CapabilityValidationError, ToolResult};
 use crate::relay_client::RelayClient;
 use crate::relay_helper::{helper_install_code, HELPER_VM_PATH, RELAY_CONFIG_VM_PATH};
+use crate::store::Job;
 use crate::relay_server::{validate_drive_path, validate_job_id, validate_relpath};
 use crate::util::{now_ts, truncate_chars};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const MAX_RETRIES: i64 = 3;
 pub const RETRY_BACKOFF_SEC: [f64; 3] = [30.0, 120.0, 480.0];
 pub const UPLOAD_HOLD_MAX_SEC: f64 = 7200.0;
 pub const EXPIRY_ATTENTION_SEC: f64 = 86_400.0;
 pub const UPLOAD_TIMEOUT_SEC: u64 = 3600;
+pub const MIN_RELAY_TOKEN_TTL_SEC: f64 = 3600.0;
+pub const RELAY_RECONCILE_INTERVAL_SEC: f64 = 300.0;
 pub const DELIVERY_MARKER: &str = "__FORNAX_DELIVERY__";
 pub const RELAY_READY_MARKER: &str = "__FORNAX_RELAY_READY__";
 const SIZE_ONLY_WARNING: &str =
@@ -96,7 +102,7 @@ fn invalid_artifacts(field: &str, requested: Value, allowed: &str, message: impl
 }
 
 impl ArtifactSpec {
-    pub fn parse(raw: &Value, fornax_job_id: &str) -> Result<ArtifactSpec, CapabilityValidationError> {
+    pub fn parse(raw: &Value) -> Result<ArtifactSpec, CapabilityValidationError> {
         let Some(map) = raw.as_object() else {
             return Err(invalid_artifacts("", raw.clone(), "object", "must be an object"));
         };
@@ -111,10 +117,15 @@ impl ArtifactSpec {
                 Some(other) => Err(invalid_artifacts(key, other.clone(), "string", "must be a string")),
             }
         };
-        let relay_job_id = match text("relay_job_id")? {
-            empty if empty.is_empty() => fornax_job_id.to_string(),
-            given => given,
-        };
+        let relay_job_id = text("relay_job_id")?;
+        if relay_job_id.is_empty() {
+            return Err(invalid_artifacts(
+                "relay_job_id",
+                Value::Null,
+                "id of a relay job already staged on the session",
+                "is required: stage the relay job first with fornax_relay(action=\"stage\", job_id=<id>, session=<session>) and pass the same id here",
+            ));
+        }
         if !validate_job_id(&relay_job_id) {
             return Err(invalid_artifacts(
                 "relay_job_id",
@@ -223,17 +234,27 @@ fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skipped| segments_match(rest, &path[skipped..])),
-        Some((segment, rest)) => path
-            .split_first()
-            .is_some_and(|(head, tail)| wildcard_matches(segment.as_bytes(), head.as_bytes()) && segments_match(rest, tail)),
+    let pattern_len = pattern.len();
+    let path_len = path.len();
+    let mut matches_from = vec![vec![false; path_len + 1]; pattern_len + 1];
+    matches_from[pattern_len][path_len] = true;
+    for pattern_index in (0..pattern_len).rev() {
+        for path_index in (0..=path_len).rev() {
+            matches_from[pattern_index][path_index] = if pattern[pattern_index] == "**" {
+                matches_from[pattern_index + 1][path_index] || (path_index < path_len && matches_from[pattern_index][path_index + 1])
+            } else {
+                path_index < path_len
+                    && wildcard_matches(pattern[pattern_index].as_bytes(), path[path_index].as_bytes())
+                    && matches_from[pattern_index + 1][path_index + 1]
+            };
+        }
     }
+    matches_from[0][0]
 }
 
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let mut pattern_segments: Vec<&str> = pattern.split('/').collect();
+    pattern_segments.dedup_by(|current, previous| *current == "**" && *previous == "**");
     let path_segments: Vec<&str> = path.split('/').collect();
     segments_match(&pattern_segments, &path_segments)
 }
@@ -276,6 +297,7 @@ pub struct Delivery {
     pub results_count: i64,
     pub results_bytes: i64,
     pub relay_purge_at: Option<f64>,
+    pub relay_copy_gone: bool,
     pub created_at: f64,
     pub updated_at: f64,
 }
@@ -308,8 +330,12 @@ impl Delivery {
         }
     }
 
+    pub fn holds_relay_copy(&self, now: f64) -> bool {
+        self.reached.relay_copy_exists() && !self.relay_copy_gone && self.relay_purge_at.is_none_or(|purge_at| purge_at > now)
+    }
+
     pub fn relay_expires_in_sec(&self, now: f64) -> Option<f64> {
-        if !self.reached.relay_copy_exists() {
+        if !self.holds_relay_copy(now) {
             return None;
         }
         self.relay_purge_at.map(|purge_at| (purge_at - now).round())
@@ -358,6 +384,9 @@ impl Delivery {
         if let Some(remaining) = self.relay_expires_in_sec(now) {
             payload.insert("relay_expires_in_sec".into(), json!(remaining));
         }
+        if self.reached.relay_copy_exists() && !self.holds_relay_copy(now) {
+            payload.insert("relay_copy_gone".into(), json!(true));
+        }
         Value::Object(payload)
     }
 
@@ -368,7 +397,7 @@ impl Delivery {
             entry["step"] = json!(failure.step.as_str());
         }
         if let Some(remaining) = self.relay_expires_in_sec(now) {
-            entry["exp"] = json!(remaining.max(0.0));
+            entry["exp"] = json!(remaining);
         }
         Some(entry)
     }
@@ -376,23 +405,24 @@ impl Delivery {
 
 pub fn build_upload_script(spec: &ArtifactSpec) -> String {
     format!(
-        r#"import json, os, subprocess, sys
+        r#"import json, os, re, subprocess, sys
 OUTPUT_DIR = {output_dir}
 RELAY_JOB_ID = {relay_job_id}
 CONFIG_PATH = {config_path}
 HELPER_PATH = {helper_path}
+FATAL_UPLOAD = re.compile(r"http (401|403|404|405|411|413|416|507) for ")
 def finish(payload):
     print({marker} + json.dumps(payload))
     sys.exit(0)
 if not os.path.isdir(OUTPUT_DIR):
-    finish({{"ok": False, "error": "output_dir does not exist on the VM: " + OUTPUT_DIR}})
+    finish({{"ok": False, "permanent": True, "error": "output_dir does not exist on the VM: " + OUTPUT_DIR}})
 try:
     with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
         stored = json.load(handle)
 except (OSError, ValueError):
-    finish({{"ok": False, "error": "relay config is missing on the VM; stage the relay job with a session first"}})
+    finish({{"ok": False, "permanent": True, "error": "relay config is missing on the VM; stage the relay job with a session first"}})
 if stored.get("job_id") != RELAY_JOB_ID:
-    finish({{"ok": False, "error": "relay config on the VM belongs to another relay job"}})
+    finish({{"ok": False, "permanent": True, "error": "relay config on the VM belongs to another relay job"}})
 {install}
 completed = subprocess.run([sys.executable, HELPER_PATH, "push", OUTPUT_DIR], capture_output=True, text=True)
 report = {{}}
@@ -403,7 +433,9 @@ for line in reversed(completed.stdout.strip().splitlines()):
     except ValueError:
         continue
 failure_detail = report.get("error") or (completed.stderr[-300:] if completed.returncode else "")
-finish({{"ok": completed.returncode == 0 and report.get("ok") is True, "totals": report.get("totals", {{}}), "failures": report.get("failures", []), "error": failure_detail}})
+failures = report.get("failures", [])
+permanent = any(FATAL_UPLOAD.search(str(item)) for item in failures)
+finish({{"ok": completed.returncode == 0 and report.get("ok") is True, "permanent": permanent, "totals": report.get("totals", {{}}), "failures": failures, "error": failure_detail}})
 "#,
         output_dir = json!(spec.output_dir),
         relay_job_id = json!(spec.relay_job_id),
@@ -462,83 +494,169 @@ fn database_failure(error: rusqlite::Error) -> StepFailure {
     StepFailure::retryable(format!("database error: {error}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotReady {
+    JobRunning,
+    JobMissing,
+    NothingToDo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryProgress {
+    NotReady(NotReady),
+    Advanced,
+    Failed,
+}
+
+impl DeliveryProgress {
+    pub fn changed_state(self) -> bool {
+        !matches!(self, DeliveryProgress::NotReady(_))
+    }
+}
+
+struct DeliveryClock {
+    base: f64,
+    started: Instant,
+}
+
+impl DeliveryClock {
+    fn starting_at(base: f64) -> DeliveryClock {
+        DeliveryClock { base, started: Instant::now() }
+    }
+
+    fn now(&self) -> f64 {
+        self.base + self.started.elapsed().as_secs_f64()
+    }
+}
+
+pub struct DeliveryClaim {
+    inflight: Arc<Mutex<HashSet<String>>>,
+    job_id: String,
+}
+
+impl Drop for DeliveryClaim {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.job_id);
+    }
+}
+
 impl Engine {
     pub fn process_deliveries_now(&self) -> ToolResult<usize> {
         self.process_deliveries_at(now_ts())
     }
 
-    fn claim_delivery(&self, job_id: &str) -> bool {
-        self.delivery_inflight
+    fn claim_delivery(&self, job_id: &str) -> Option<DeliveryClaim> {
+        let inserted = self
+            .delivery_inflight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(job_id.to_string())
+            .insert(job_id.to_string());
+        inserted.then(|| DeliveryClaim { inflight: Arc::clone(&self.delivery_inflight), job_id: job_id.to_string() })
     }
 
-    fn release_delivery(&self, job_id: &str) {
-        self.delivery_inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(job_id);
-    }
-
-    fn run_claimed_delivery(&self, delivery: Delivery, now: f64) -> ToolResult<bool> {
+    fn run_claimed_delivery(&self, delivery: Delivery, clock: &DeliveryClock) -> ToolResult<DeliveryProgress> {
         let Some(job) = self.store.get_job(&delivery.job_id)? else {
-            return Ok(false);
+            return Ok(DeliveryProgress::NotReady(NotReady::JobMissing));
         };
         if job.status == "running" {
-            return Ok(false);
+            return Ok(DeliveryProgress::NotReady(NotReady::JobRunning));
         }
-        self.drive_delivery(delivery, &job.status, &job.session_name, now)?;
-        Ok(true)
+        self.drive_delivery(delivery, &job.status, &job.session_name, clock)
+    }
+
+    fn deliveries_housekeeping(&self, now: f64) -> ToolResult<bool> {
+        let failed_orphans = self.store.fail_orphan_deliveries(now)?;
+        let purged = self.store.mark_purged_relay_copies(now)?;
+        let reconciled = self.reconcile_relay_copies(now)?;
+        Ok(failed_orphans + purged + reconciled > 0)
+    }
+
+    pub fn reconcile_relay_copies(&self, now: f64) -> ToolResult<usize> {
+        {
+            let mut last = self.relay_reconcile_at.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if now - *last < RELAY_RECONCILE_INTERVAL_SEC {
+                return Ok(0);
+            }
+            *last = now;
+        }
+        let holders = self.store.settled_relay_copy_holders(now)?;
+        if holders.is_empty() {
+            return Ok(0);
+        }
+        let Ok(client) = RelayClient::from_config(&self.cfg) else {
+            return Ok(0);
+        };
+        let mut gone = 0;
+        for delivery in holders {
+            match client.status(&delivery.spec.relay_job_id) {
+                Err(message) if message.contains("HTTP 404") => {
+                    self.store.mark_relay_copy_gone(&delivery.job_id)?;
+                    gone += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(gone)
     }
 
     pub fn process_deliveries_at(&self, now: f64) -> ToolResult<usize> {
+        let clock = DeliveryClock::starting_at(now);
+        let housekeeping_changed = self.deliveries_housekeeping(now)?;
         let mut processed = 0;
         for delivery in self.store.due_deliveries(now)? {
-            let job_id = delivery.job_id.clone();
-            if !self.claim_delivery(&job_id) {
+            let Some(_claim) = self.claim_delivery(&delivery.job_id) else {
                 continue;
-            }
-            let outcome = self.run_claimed_delivery(delivery, now);
-            self.release_delivery(&job_id);
-            if outcome? {
+            };
+            if self.run_claimed_delivery(delivery, &clock)?.changed_state() {
                 processed += 1;
             }
         }
-        if processed > 0 {
+        if processed > 0 || housekeeping_changed {
             self.waker.wake();
         }
         Ok(processed)
     }
 
-    pub fn spawn_due_deliveries(self: &std::sync::Arc<Engine>, now: f64) -> ToolResult<usize> {
+    pub fn spawn_due_deliveries(self: &Arc<Engine>, now: f64) -> ToolResult<usize> {
+        if self.deliveries_housekeeping(now)? {
+            self.waker.wake();
+        }
         let mut started = 0;
         for delivery in self.store.due_deliveries(now)? {
             let job_id = delivery.job_id.clone();
-            if !self.claim_delivery(&job_id) {
+            let Some(claim) = self.claim_delivery(&job_id) else {
                 continue;
-            }
+            };
             started += 1;
-            let engine = std::sync::Arc::clone(self);
+            let engine = Arc::clone(self);
             std::thread::spawn(move || {
-                if let Err(error) = engine.run_claimed_delivery(delivery, now_ts()) {
-                    eprintln!("fornax delivery {job_id} error: {error}");
+                let _claim = claim;
+                let clock = DeliveryClock::starting_at(now_ts());
+                match engine.run_claimed_delivery(delivery, &clock) {
+                    Ok(progress) if progress.changed_state() => {
+                        engine.waker.wake();
+                        engine.delivery_waker.wake();
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("fornax delivery {job_id} error: {error}"),
                 }
-                engine.release_delivery(&job_id);
-                engine.waker.wake();
-                engine.delivery_waker.wake();
             });
         }
         Ok(started)
     }
 
-    fn drive_delivery(&self, mut delivery: Delivery, job_status: &str, session: &str, now: f64) -> ToolResult<()> {
+    fn drive_delivery(&self, mut delivery: Delivery, job_status: &str, session: &str, clock: &DeliveryClock) -> ToolResult<DeliveryProgress> {
+        let mut progress = DeliveryProgress::NotReady(NotReady::NothingToDo);
         while !delivery.is_settled() {
             let Some(step) = delivery.reached.next() else {
                 break;
             };
             match self.run_delivery_step(&delivery, step, job_status, session) {
                 Ok(()) => {
+                    progress = DeliveryProgress::Advanced;
                     let Some(refreshed) = self.store.get_delivery(&delivery.job_id)? else {
                         break;
                     };
@@ -550,7 +668,7 @@ impl Engine {
                         step,
                         &truncate_chars(&failure.message, 400),
                         failure.permanent,
-                        now,
+                        clock.now(),
                     )?;
                     let outcome = if recorded.exhausted() { "gave up" } else { "will retry" };
                     eprintln!(
@@ -560,11 +678,11 @@ impl Engine {
                         recorded.failures,
                         recorded.error
                     );
-                    break;
+                    return Ok(DeliveryProgress::Failed);
                 }
             }
         }
-        Ok(())
+        Ok(progress)
     }
 
     fn run_delivery_step(&self, delivery: &Delivery, step: Stage, job_status: &str, session: &str) -> Result<(), StepFailure> {
@@ -620,10 +738,16 @@ impl Engine {
             return self.advance(delivery, Stage::TrainingCompleted, Stage::UploadedToRelay);
         }
         let detail = report["error"].as_str().filter(|text| !text.is_empty()).map(str::to_string).unwrap_or_else(|| {
-            let failures = report["failures"].as_array().map_or(0, Vec::len);
-            format!("{failures} file(s) failed to upload")
+            let failures = report["failures"].as_array().cloned().unwrap_or_default();
+            let first = failures.first().and_then(Value::as_str).unwrap_or("no detail");
+            format!("{} file(s) failed to upload, first: {first}", failures.len())
         });
-        Err(StepFailure::retryable(format!("VM upload failed: {detail}")))
+        let message = format!("VM upload failed: {detail}");
+        if report["permanent"].as_bool() == Some(true) {
+            Err(StepFailure::permanent(message))
+        } else {
+            Err(StepFailure::retryable(message))
+        }
     }
 
     fn relay_client(&self) -> Result<RelayClient, StepFailure> {
@@ -692,6 +816,32 @@ impl Engine {
         self.advance(delivery, Stage::DriveHashVerified, Stage::CleanupCompleted)
     }
 
+    pub fn job_payload_with_delivery(&self, job: &Job, now: f64) -> ToolResult<Value> {
+        let mut payload = job.to_json(now);
+        if let Some(delivery) = self.store.get_delivery(&job.job_id)? {
+            payload["delivery"] = delivery.to_json(now);
+        }
+        Ok(payload)
+    }
+
+    pub fn ensure_relay_job_unclaimed(&self, spec: &ArtifactSpec) -> ToolResult<()> {
+        let Some(holder) = self.store.delivery_using_relay_job(&spec.relay_job_id, now_ts())? else {
+            return Ok(());
+        };
+        Err(CapabilityValidationError::new(
+            "artifacts_relay_job_in_use",
+            format!(
+                "relay job '{}' already belongs to the delivery of job '{holder}', and a second delivery could delete its files",
+                spec.relay_job_id
+            ),
+            "artifacts.relay_job_id",
+            json!(spec.relay_job_id),
+            json!("a relay job id that no other unsettled delivery uses"),
+            "Stage a separate relay job for this run, or wait until the other delivery is cleaned up or its relay copy is purged.",
+        )
+        .into())
+    }
+
     pub fn check_relay_ready_for(&self, session: &str, spec: &ArtifactSpec) -> Result<(), CapabilityValidationError> {
         let not_ready = |reason: String| {
             CapabilityValidationError::new(
@@ -706,6 +856,7 @@ impl Engine {
         if self.cfg.relay_admin_url.trim().is_empty() {
             return Err(not_ready("FORNAX_RELAY_ADMIN_URL is not set".to_string()));
         }
+        self.check_relay_token_alive(spec, &not_ready)?;
         let result = self
             .colab
             .exec_python(session, &build_relay_ready_script(&spec.relay_job_id), 30)
@@ -719,6 +870,34 @@ impl Engine {
                 truncate_chars(&result.combined(), 160)
             ))),
         }
+    }
+
+    fn check_relay_token_alive(
+        &self,
+        spec: &ArtifactSpec,
+        not_ready: &dyn Fn(String) -> CapabilityValidationError,
+    ) -> Result<(), CapabilityValidationError> {
+        let client = RelayClient::from_config(&self.cfg).map_err(|message| not_ready(format!("relay client: {message}")))?;
+        let status = match client.status(&spec.relay_job_id) {
+            Ok(status) => status,
+            Err(message) if message.contains("HTTP 404") => {
+                return Err(not_ready(format!("relay job '{}' does not exist on the relay", spec.relay_job_id)));
+            }
+            Err(message) => return Err(not_ready(format!("could not query the relay: {message}"))),
+        };
+        if status["revoked"].as_bool() != Some(false) {
+            return Err(not_ready(format!("relay job '{}' is revoked or has no token; stage it again", spec.relay_job_id)));
+        }
+        let remaining = status["expires_at"].as_f64().map_or(0.0, |expires_at| expires_at - now_ts());
+        if remaining < MIN_RELAY_TOKEN_TTL_SEC {
+            return Err(not_ready(format!(
+                "the relay token for '{}' expires in {} s, below the {} s minimum; stage it again with a longer ttl_sec",
+                spec.relay_job_id,
+                remaining.max(0.0).round(),
+                MIN_RELAY_TOKEN_TTL_SEC
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -742,24 +921,106 @@ mod tests {
 
     #[test]
     fn spec_defaults_and_validation() {
-        let spec = ArtifactSpec::parse(&json!({"output_dir": "/content/out", "drive_dest": "Colab-Jobs/p/j"}), "job-abc").unwrap();
-        assert_eq!(spec.relay_job_id, "job-abc");
+        let spec = ArtifactSpec::parse(&json!({"relay_job_id": "run-9", "output_dir": "/content/out", "drive_dest": "Colab-Jobs/p/j"})).unwrap();
+        assert_eq!(spec.relay_job_id, "run-9");
         assert!(spec.sync_on_finish);
         assert!(spec.required.is_empty());
-        let no_sync = ArtifactSpec::parse(&json!({"output_dir": "/content/out", "sync_on_finish": false}), "job-abc").unwrap();
+        let no_sync = ArtifactSpec::parse(&json!({"relay_job_id": "run-9", "output_dir": "/content/out", "sync_on_finish": false})).unwrap();
         assert!(!no_sync.sync_on_finish);
         for bad in [
-            json!({"drive_dest": "x"}),
-            json!({"output_dir": "relative", "drive_dest": "x"}),
-            json!({"output_dir": "/o"}),
-            json!({"output_dir": "/o", "drive_dest": "../x"}),
+            json!({"output_dir": "/o", "drive_dest": "x"}),
+            json!({"relay_job_id": "r", "drive_dest": "x"}),
+            json!({"relay_job_id": "r", "output_dir": "relative", "drive_dest": "x"}),
+            json!({"relay_job_id": "r", "output_dir": "/o"}),
+            json!({"relay_job_id": "r", "output_dir": "/o", "drive_dest": "../x"}),
             json!({"output_dir": "/o", "drive_dest": "x", "relay_job_id": "bad id"}),
-            json!({"output_dir": "/o", "drive_dest": "x", "required": ["../up"]}),
-            json!({"output_dir": "/o", "drive_dest": "x", "required": "a"}),
-            json!({"output_dir": "/o", "drive_dest": "x", "extra": 1}),
+            json!({"relay_job_id": "r", "output_dir": "/o", "drive_dest": "x", "required": ["../up"]}),
+            json!({"relay_job_id": "r", "output_dir": "/o", "drive_dest": "x", "required": "a"}),
+            json!({"relay_job_id": "r", "output_dir": "/o", "drive_dest": "x", "extra": 1}),
         ] {
-            assert!(ArtifactSpec::parse(&bad, "job-abc").is_err(), "{bad}");
+            assert!(ArtifactSpec::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    fn recursive_reference_match(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|skipped| recursive_reference_match(rest, &path[skipped..])),
+            Some((segment, rest)) => path
+                .split_first()
+                .is_some_and(|(head, tail)| wildcard_matches(segment.as_bytes(), head.as_bytes()) && recursive_reference_match(rest, tail)),
+        }
+    }
+
+    fn sequences(alphabet: &[&'static str], max_len: usize) -> Vec<Vec<&'static str>> {
+        let mut all: Vec<Vec<&'static str>> = vec![Vec::new()];
+        let mut frontier = all.clone();
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for symbol in alphabet {
+                    let mut extended = prefix.clone();
+                    extended.push(symbol);
+                    next.push(extended);
+                }
+            }
+            all.extend(next.iter().cloned());
+            frontier = next;
+        }
+        all
+    }
+
+    #[test]
+    fn segment_matching_agrees_with_the_recursive_definition() {
+        let patterns = sequences(&["**", "*", "a", "a*", "?"], 4);
+        let paths = sequences(&["a", "b", "ab"], 5);
+        for pattern in &patterns {
+            for path in &paths {
+                assert_eq!(segments_match(pattern, path), recursive_reference_match(pattern, path), "{pattern:?} vs {path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_double_stars_do_not_blow_up() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pattern = format!("{}zzz", "**/".repeat(30));
+            let path = vec!["a"; 60].join("/");
+            let _ = sender.send(glob_matches(&pattern, &path));
+        });
+        assert_eq!(receiver.recv_timeout(std::time::Duration::from_secs(5)), Ok(false));
+    }
+
+    #[test]
+    fn a_purged_or_gone_relay_copy_never_reports_an_expiry() {
+        let spec = ArtifactSpec::parse(&json!({"relay_job_id": "r", "output_dir": "/o", "sync_on_finish": false})).unwrap();
+        let mut delivery = Delivery {
+            job_id: "job-1".into(),
+            spec,
+            reached: Stage::ManifestVerified,
+            failure: None,
+            job_outcome: None,
+            verification: None,
+            warnings: Vec::new(),
+            results_count: 1,
+            results_bytes: 1,
+            relay_purge_at: Some(1000.0),
+            relay_copy_gone: false,
+            created_at: 0.0,
+            updated_at: 0.0,
+        };
+        assert_eq!(delivery.relay_expires_in_sec(900.0), Some(100.0));
+        assert_eq!(delivery.needs_attention(900.0), Some("relay_expiring"));
+        for now in [1000.0, 5000.0] {
+            assert_eq!(delivery.relay_expires_in_sec(now), None, "no negative expiry at {now}");
+            assert_eq!(delivery.needs_attention(now), None);
+            assert!(delivery.attention_entry(now).is_none());
+            assert_eq!(delivery.to_json(now)["relay_copy_gone"], json!(true));
+        }
+        delivery.relay_purge_at = Some(9000.0);
+        delivery.relay_copy_gone = true;
+        assert_eq!(delivery.relay_expires_in_sec(900.0), None);
     }
 
     #[test]

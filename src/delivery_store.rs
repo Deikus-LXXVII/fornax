@@ -20,12 +20,16 @@ create table if not exists deliveries(
     results_count int not null default 0,
     results_bytes int not null default 0,
     relay_purge_at real,
+    relay_copy_gone int not null default 0,
     created_at real not null,
     updated_at real not null
 );
 ";
 
+pub const DELIVERY_MIGRATIONS: [(&str, &str); 1] = [("relay_copy_gone", "int not null default 0")];
+
 const DELIVERY_LIST_LIMIT: i64 = 200;
+const ORPHAN_DELIVERY_ERROR: &str = "the job record for this delivery no longer exists";
 
 fn corrupt(column: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -67,6 +71,7 @@ fn delivery_from_row(row: &Row<'_>) -> DbResult<Delivery> {
         results_count: row.get("results_count")?,
         results_bytes: row.get("results_bytes")?,
         relay_purge_at: row.get("relay_purge_at")?,
+        relay_copy_gone: row.get::<_, i64>("relay_copy_gone")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -85,18 +90,17 @@ pub fn upload_holds_session(conn: &Connection, session: &str, now: f64) -> DbRes
     Ok(holding > 0)
 }
 
+pub fn insert_delivery(conn: &Connection, job_id: &str, spec: &ArtifactSpec, now: f64) -> DbResult<()> {
+    conn.execute(
+        "insert or ignore into deliveries(job_id, spec_json, created_at, updated_at) values(?1, ?2, ?3, ?3)",
+        params![job_id, spec.to_json().to_string(), now],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn create_delivery(&self, job_id: &str, spec: &ArtifactSpec, now: f64) -> DbResult<()> {
-        self.conn().execute(
-            "insert or ignore into deliveries(job_id, spec_json, created_at, updated_at) values(?1, ?2, ?3, ?3)",
-            params![job_id, spec.to_json().to_string(), now],
-        )?;
-        Ok(())
-    }
-
-    pub fn remove_delivery(&self, job_id: &str) -> DbResult<()> {
-        self.conn().execute("delete from deliveries where job_id=?", [job_id])?;
-        Ok(())
+        insert_delivery(&self.conn(), job_id, spec, now)
     }
 
     pub fn get_delivery(&self, job_id: &str) -> DbResult<Option<Delivery>> {
@@ -116,11 +120,76 @@ impl Store {
 
     pub fn due_deliveries(&self, now: f64) -> DbResult<Vec<Delivery>> {
         let conn = self.conn();
-        let mut statement = conn.prepare("select * from deliveries where reached != 'cleanup_completed' order by created_at")?;
+        let mut statement = conn.prepare(
+            "select d.* from deliveries d join jobs j on j.job_id = d.job_id
+             where d.reached != 'cleanup_completed' and j.status != 'running' order by d.created_at",
+        )?;
         let rows = statement
             .query_map([], delivery_from_row)?
             .collect::<DbResult<Vec<_>>>()?;
         Ok(rows.into_iter().filter(|delivery| delivery.is_due(now)).collect())
+    }
+
+    pub fn fail_orphan_deliveries(&self, now: f64) -> DbResult<usize> {
+        let orphans = {
+            let conn = self.conn();
+            let mut statement = conn.prepare(
+                "select d.* from deliveries d left join jobs j on j.job_id = d.job_id
+                 where j.job_id is null and d.reached != 'cleanup_completed'",
+            )?;
+            let rows = statement
+                .query_map([], delivery_from_row)?
+                .collect::<DbResult<Vec<_>>>()?;
+            rows
+        };
+        let mut failed = 0;
+        for orphan in orphans.iter().filter(|delivery| !delivery.is_settled()) {
+            let step = orphan.reached.next().unwrap_or(orphan.reached);
+            self.record_delivery_failure(&orphan.job_id, step, ORPHAN_DELIVERY_ERROR, true, now)?;
+            failed += 1;
+        }
+        Ok(failed)
+    }
+
+    pub fn mark_purged_relay_copies(&self, now: f64) -> DbResult<usize> {
+        self.conn().execute(
+            "update deliveries set relay_copy_gone=1
+             where relay_copy_gone=0 and relay_purge_at is not null and relay_purge_at <= ?1
+               and reached in ('uploaded_to_relay', 'manifest_verified', 'synced_to_drive', 'drive_hash_verified')",
+            [now],
+        )
+    }
+
+    pub fn mark_relay_copy_gone(&self, job_id: &str) -> DbResult<()> {
+        self.conn()
+            .execute("update deliveries set relay_copy_gone=1 where job_id=?", [job_id])?;
+        Ok(())
+    }
+
+    pub fn settled_relay_copy_holders(&self, now: f64) -> DbResult<Vec<Delivery>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("select * from deliveries where reached != 'cleanup_completed' and relay_copy_gone=0")?;
+        let rows = statement
+            .query_map([], delivery_from_row)?
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|delivery| delivery.is_settled() && delivery.holds_relay_copy(now))
+            .collect())
+    }
+
+    pub fn delivery_using_relay_job(&self, relay_job_id: &str, now: f64) -> DbResult<Option<String>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("select * from deliveries where reached != 'cleanup_completed'")?;
+        let rows = statement
+            .query_map([], delivery_from_row)?
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .find(|delivery| {
+                delivery.spec.relay_job_id == relay_job_id && (!delivery.is_settled() || delivery.holds_relay_copy(now))
+            })
+            .map(|delivery| delivery.job_id))
     }
 
     pub fn has_unsettled_deliveries(&self) -> DbResult<bool> {
@@ -134,7 +203,8 @@ impl Store {
 
     pub fn advance_delivery(&self, job_id: &str, from: Stage, to: Stage, now: f64) -> DbResult<bool> {
         let changed = self.conn().execute(
-            "update deliveries set reached=?1, failed_step=null, error=null, failures=0, next_attempt_at=null, updated_at=?2
+            "update deliveries set reached=?1, failed_step=null, error=null, failures=0, next_attempt_at=null, updated_at=?2,
+                relay_copy_gone=case when ?1='uploaded_to_relay' then 0 else relay_copy_gone end
              where job_id=?3 and reached=?4",
             params![to.as_str(), now, job_id, from.as_str()],
         )?;

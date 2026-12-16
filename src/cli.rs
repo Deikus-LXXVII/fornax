@@ -2,7 +2,7 @@ use crate::errors::CapabilityValidationError;
 use crate::colab::{Colab, ColabClient};
 use crate::config::Config;
 use crate::daemon::run_daemon;
-use crate::engine::{Engine, LaunchArgs};
+use crate::engine::{append_warning, Engine, LaunchArgs, AUTO_STOP_DISABLED_WARNING};
 use crate::errors::ToolError;
 use crate::ipc;
 use crate::mcp::{run_stdio, wire_to_outcome};
@@ -31,7 +31,7 @@ Commands:
   usage                           live compute-unit balance and rates
   sessions [--cached] [--all]     Colab sessions with hardware telemetry
   wait -s NAME [--gpu G4] [--fallback A100,L4] [--high-mem] [--max-wait SEC] [--interval SEC] [--async]
-  launch -s NAME --name JOB --command CMD [--progress-path P] [--log-path P] [--proc-pattern RX] [--auto-stop] [--disable-idle-watchdog]
+  launch -s NAME --name JOB --command CMD [--progress-path P] [--log-path P] [--proc-pattern RX] [--no-auto-stop] [--disable-idle-watchdog] [--artifacts-json JSON]
   status [--refresh] [--prometheus] [--job ID] [--extend-auto-stop SEC]
   capacity [--hours N]            tier availability and best UTC window
   stop -s NAME                    stop a session
@@ -315,7 +315,11 @@ fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
             ipc::wake_daemon(&cfg.socket_path());
         }
         let job = engine.store.get_job(&job_id).map_err(|error| fail_tool(error.into()))?;
-        print_json(&job.map_or(Value::Null, |job| job.to_json(now)));
+        let payload = match job {
+            Some(job) => engine.job_payload_with_delivery(&job, now).map_err(fail_tool)?,
+            None => Value::Null,
+        };
+        print_json(&payload);
         return Ok(0);
     }
     if args.has("--prometheus") {
@@ -327,6 +331,10 @@ fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
 }
 
 fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
+    let artifacts = match args.value(&["--artifacts-json"]) {
+        Some(raw) => Some(serde_json::from_str::<Value>(&raw).map_err(|error| usage_error(&format!("--artifacts-json is not valid JSON: {error}")))?),
+        None => None,
+    };
     let launch = LaunchArgs {
         session: args.required(&["-s", "--session"]).map_err(|m| usage_error(&m))?,
         name: args.required(&["--name"]).map_err(|m| usage_error(&m))?,
@@ -334,27 +342,27 @@ fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         progress_path: args.value(&["--progress-path"]).unwrap_or_default(),
         log_path: args.value(&["--log-path"]).unwrap_or_default(),
         proc_pattern: args.value(&["--proc-pattern"]).unwrap_or_default(),
-        auto_stop: args.has("--auto-stop"),
+        auto_stop: !args.has("--no-auto-stop"),
         disable_idle_watchdog: args.has("--disable-idle-watchdog"),
         preflight: None,
-        artifacts: None,
+        artifacts,
     };
     let socket = cfg.socket_path();
     if ipc::daemon_running(&socket) {
-        let body = json!({
-            "name": "fornax_launch_job",
-            "arguments": {
-                "session": launch.session,
-                "name": launch.name,
-                "command": launch.command,
-                "progress_path": launch.progress_path,
-                "log_path": launch.log_path,
-                "proc_pattern": launch.proc_pattern,
-                "auto_stop": launch.auto_stop,
-                "disable_idle_watchdog": launch.disable_idle_watchdog,
-            },
-        })
-        .to_string();
+        let mut arguments = json!({
+            "session": launch.session,
+            "name": launch.name,
+            "command": launch.command,
+            "progress_path": launch.progress_path,
+            "log_path": launch.log_path,
+            "proc_pattern": launch.proc_pattern,
+            "auto_stop": launch.auto_stop,
+            "disable_idle_watchdog": launch.disable_idle_watchdog,
+        });
+        if let Some(artifacts) = &launch.artifacts {
+            arguments["artifacts"] = artifacts.clone();
+        }
+        let body = json!({"name": "fornax_launch_job", "arguments": arguments}).to_string();
         match ipc::request(&socket, "POST", "/mcp/call", Some(&body), None) {
             Ok((200, response)) => {
                 let wire: Value = serde_json::from_str(&response).map_err(|error| {
@@ -376,7 +384,11 @@ fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         }
     }
     let engine = engine(cfg)?;
-    let launched = engine.launch_job(launch).map_err(fail_tool)?;
+    let auto_stop = launch.auto_stop;
+    let mut launched = engine.launch_job(launch).map_err(fail_tool)?;
+    if !auto_stop {
+        append_warning(&mut launched, AUTO_STOP_DISABLED_WARNING);
+    }
     ipc::wake_daemon(&socket);
     print_json(&launched);
     Ok(0)

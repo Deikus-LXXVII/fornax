@@ -3,7 +3,11 @@
 ### Artifact delivery
 
 - `fornax_launch_job` accepts `artifacts` (`output_dir`, `required` globs, `drive_dest`, `relay_job_id`, `sync_on_finish`). The daemon uploads the outputs from the VM to the relay, checks the required files, lets the VM stop, then syncs to Drive and cleans the relay only after hash verification. State is stored in the new `deliveries` table, transitions are idempotent, and a restart resumes from the last state. Failed steps retry up to three times with backoff.
-- An `auto_stop` VM is held until its upload attempt finishes (at most 2 hours after the job ended); Drive sync never delays the stop.
+- An `auto_stop` VM is held until its outputs are on the relay (`uploaded_to_relay`), the upload failed for good, or 2 hours passed after the job ended; manifest check, Drive sync and cleanup never delay the stop.
+- `relay_job_id` is required in `artifacts`. Launch checks that the relay job exists, is not revoked and has a token valid for at least one hour, and refuses a relay job that another unsettled delivery or retained relay copy still uses.
+- The delivery loop only picks deliveries whose job has finished and whose retry time has come, so a running job no longer makes the daemon spin and hit Colab. A delivery whose job row is gone is failed once. Retry backoff starts when the step fails, after the time the step took.
+- Permanent upload failures (missing `output_dir`, rejected relay token, relay config of another job) no longer retry or hold the VM. Settled deliveries stop showing `relay_expiring` after the relay copy was purged or deleted by hand (`relay_copy_gone`).
+- `fornax launch` defaults `auto_stop` to on (`--no-auto-stop` opts out and warns in the direct path too), accepts `--artifacts-json`, and `fornax status --job` shows `delivery`.
 - `fornax_job_status` and `fornax_overview` show delivery state. The compact overview adds an `attention` list for failed deliveries and relay copies expiring within 24 hours. The relay status response adds `purge_at` and `retention_sec`.
 
 ### Fixes
