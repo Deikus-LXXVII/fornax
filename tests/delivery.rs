@@ -198,14 +198,13 @@ impl Fixture {
         assert!(report.stdout.contains("\"ok\": true"), "{}{}", report.stdout, report.stderr);
     }
 
-    fn wait_until_settled(&self, job_id: &str) {
-        for _ in 0..200 {
-            if self.engine.store.get_delivery(job_id).unwrap().unwrap().is_settled() {
-                return;
-            }
-            self.engine.delivery_waker.wait(Duration::from_millis(100));
+    fn spawn_and_join(&self, now: f64) -> usize {
+        let workers = self.engine.spawn_due_deliveries_joinable(now).unwrap();
+        let started = workers.len();
+        for worker in workers {
+            worker.join().expect("a delivery worker thread panicked");
         }
-        panic!("delivery {job_id} did not settle");
+        started
     }
 
     fn session_stopped(&self) -> bool {
@@ -598,11 +597,11 @@ fn delivery_transitions_are_idempotent_and_failures_count_per_step() {
     assert!(store.advance_delivery("job-x", Stage::Pending, Stage::TrainingCompleted, 3.0).unwrap());
     assert!(!store.advance_delivery("job-x", Stage::Pending, Stage::TrainingCompleted, 4.0).unwrap(), "replaying a transition is a no-op");
     assert!(!store.advance_delivery("job-x", Stage::Pending, Stage::UploadedToRelay, 4.0).unwrap(), "skipping a stage is refused");
-    let first = store.record_delivery_failure("job-x", Stage::UploadedToRelay, "boom", false, 10.0).unwrap();
+    let first = store.record_delivery_failure("job-x", Stage::UploadedToRelay, "boom", false, 10.0).unwrap().unwrap();
     assert_eq!((first.failures, first.next_attempt_at), (1, Some(40.0)));
-    let second = store.record_delivery_failure("job-x", Stage::UploadedToRelay, "boom", false, 50.0).unwrap();
+    let second = store.record_delivery_failure("job-x", Stage::UploadedToRelay, "boom", false, 50.0).unwrap().unwrap();
     assert_eq!((second.failures, second.retries()), (2, 1));
-    let other_step = store.record_delivery_failure("job-x", Stage::ManifestVerified, "other", false, 60.0).unwrap();
+    let other_step = store.record_delivery_failure("job-x", Stage::ManifestVerified, "other", false, 60.0).unwrap().unwrap();
     assert_eq!(other_step.failures, 1, "a different step starts its own count");
     assert!(store.advance_delivery("job-x", Stage::TrainingCompleted, Stage::UploadedToRelay, 70.0).unwrap());
     let cleared = store.get_delivery("job-x").unwrap().unwrap();
@@ -617,13 +616,7 @@ fn daemon_style_spawn_runs_deliveries_off_thread_and_skips_ones_already_in_fligh
     fixture.write_outputs(&[("model.bin", "weights")]);
     let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
 
-    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
-    for _ in 0..120 {
-        if fixture.engine.store.get_delivery(&job_id).unwrap().unwrap().is_settled() {
-            break;
-        }
-        fixture.engine.delivery_waker.wait(std::time::Duration::from_secs(1));
-    }
+    assert_eq!(fixture.spawn_and_join(finish_at + 1.0), 1);
     let state = fixture.delivery_state(&job_id);
     assert_eq!(state["state"], "cleanup_completed", "{state}");
     assert_eq!(fixture.upload_attempts(), 1);
@@ -677,18 +670,19 @@ fn running_jobs_are_not_due_so_the_delivery_loop_stays_idle() {
     }
     assert_eq!(started, 0, "no delivery thread may start while the job still runs");
     assert_eq!(fixture.engine.process_deliveries_at(created + 5.0).unwrap(), 0);
-    let waiting_since = Instant::now();
-    fixture.engine.delivery_waker.wait(Duration::from_millis(300));
     assert!(
-        waiting_since.elapsed() >= Duration::from_millis(250),
+        fixture.engine.store.due_deliveries(created + 2000.0).unwrap().is_empty(),
+        "a running job has no due delivery however late it is"
+    );
+    assert!(
+        !fixture.engine.delivery_waker.take_pending(),
         "the delivery loop must not be woken by deliveries it could not advance"
     );
     assert_eq!(fixture.delivery_state(&job_id)["state"], "pending");
     assert_eq!(fixture.upload_attempts(), 0);
 
     let finish_at = fixture.finish_job(&job_id, created);
-    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
-    fixture.wait_until_settled(&job_id);
+    assert_eq!(fixture.spawn_and_join(finish_at + 1.0), 1);
     assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
     fixture.relay.shutdown();
 }
@@ -982,12 +976,15 @@ fn a_delivery_already_running_is_not_started_twice() {
     let gate = UploadGate::new();
     *fixture.vm.gate.lock().unwrap() = Some(gate.clone());
 
-    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
+    let workers = fixture.engine.spawn_due_deliveries_joinable(finish_at + 1.0).unwrap();
+    assert_eq!(workers.len(), 1);
     gate.wait_until_entered();
     assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 2.0).unwrap(), 0, "the in-flight delivery is skipped");
     assert_eq!(fixture.engine.process_deliveries_at(finish_at + 3.0).unwrap(), 0, "so is a synchronous pass");
     gate.release();
-    fixture.wait_until_settled(&job_id);
+    for worker in workers {
+        worker.join().unwrap();
+    }
     assert_eq!(fixture.upload_attempts(), 1);
     assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
     fixture.relay.shutdown();
@@ -999,19 +996,101 @@ fn a_panicking_delivery_thread_releases_its_claim() {
     fixture.write_outputs(&[("model.bin", "weights")]);
     let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
     fixture.vm.panic_on_upload.store(true, Ordering::SeqCst);
-    assert_eq!(fixture.engine.spawn_due_deliveries(finish_at + 1.0).unwrap(), 1);
-
-    let mut restarted = 0;
-    for _ in 0..100 {
-        restarted = fixture.engine.spawn_due_deliveries(finish_at + 2.0).unwrap();
-        if restarted > 0 {
-            break;
-        }
-        fixture.engine.delivery_waker.wait(Duration::from_millis(50));
+    let crashed = fixture.engine.spawn_due_deliveries_joinable(finish_at + 1.0).unwrap();
+    assert_eq!(crashed.len(), 1);
+    for worker in crashed {
+        assert!(worker.join().is_err(), "the simulated crash must unwind the worker thread");
     }
-    assert_eq!(restarted, 1, "the claim of the crashed thread must be released");
-    fixture.wait_until_settled(&job_id);
+
+    assert_eq!(fixture.spawn_and_join(finish_at + 2.0), 1, "the claim of the crashed thread must be released");
     assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_stale_snapshot_claimed_after_another_worker_settled_the_delivery_does_nothing() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    let stale = fixture.engine.store.due_deliveries(finish_at + 1.0).unwrap();
+    assert_eq!(stale.len(), 1);
+
+    assert_eq!(fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap(), 1);
+    assert_eq!(fixture.delivery_state(&job_id)["state"], "cleanup_completed");
+    let settled = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+
+    assert_eq!(fixture.engine.process_delivery_snapshots_at(&stale, finish_at + 2.0).unwrap(), 0);
+    let after = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+    assert_eq!(after.reached, Stage::CleanupCompleted);
+    assert!(after.failure.is_none());
+    assert_eq!(after.updated_at, settled.updated_at, "a settled delivery is not rewritten");
+    assert_eq!(fixture.upload_attempts(), 1);
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_stale_snapshot_inside_the_backoff_window_does_not_rerun_the_step() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.vm.fail_uploads.store(true, Ordering::SeqCst);
+    let stale = fixture.engine.store.due_deliveries(finish_at + 1.0).unwrap();
+    assert_eq!(stale.len(), 1);
+
+    assert_eq!(fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap(), 1);
+    assert_eq!(fixture.upload_attempts(), 1);
+    let failed = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+    let failure = failed.failure.clone().expect("the upload failed once");
+    assert_eq!(failure.next_attempt_at, Some(finish_at + 1.0 + 30.0));
+
+    assert_eq!(fixture.engine.process_delivery_snapshots_at(&stale, finish_at + 2.0).unwrap(), 0);
+    assert_eq!(fixture.upload_attempts(), 1, "the retry must wait for its backoff");
+    let after = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+    assert_eq!(after.failure.map(|failure| failure.failures), Some(1));
+    assert_eq!(after.updated_at, failed.updated_at);
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn a_late_failure_never_overwrites_a_completed_or_exhausted_delivery() {
+    let store = Store::open_in_memory().unwrap();
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({"relay_job_id": "relay-x", "output_dir": "/o", "drive_dest": "d"})).unwrap();
+    store.create_delivery("job-done", &spec, 1.0).unwrap();
+    let mut from = Stage::Pending;
+    while let Some(to) = from.next() {
+        assert!(store.advance_delivery("job-done", from, to, 2.0).unwrap());
+        from = to;
+    }
+    assert!(store.record_delivery_failure("job-done", Stage::CleanupCompleted, "stale", false, 10.0).unwrap().is_none());
+    assert!(store.record_delivery_failure("job-done", Stage::DriveHashVerified, "stale", false, 10.0).unwrap().is_none());
+    let done = store.get_delivery("job-done").unwrap().unwrap();
+    assert_eq!(done.reached, Stage::CleanupCompleted);
+    assert!(done.failure.is_none());
+    assert_eq!(done.updated_at, 2.0);
+
+    store.create_delivery("job-gave-up", &spec, 1.0).unwrap();
+    assert!(store.advance_delivery("job-gave-up", Stage::Pending, Stage::TrainingCompleted, 2.0).unwrap());
+    let exhausted = store.record_delivery_failure("job-gave-up", Stage::UploadedToRelay, "fatal", true, 3.0).unwrap().unwrap();
+    assert!(exhausted.exhausted());
+    assert!(store.record_delivery_failure("job-gave-up", Stage::UploadedToRelay, "late", false, 9.0).unwrap().is_none());
+    let kept = store.get_delivery("job-gave-up").unwrap().unwrap().failure.unwrap();
+    assert_eq!((kept.error.as_str(), kept.failures), ("fatal", 1));
+}
+
+#[test]
+fn spawned_workers_schedule_retries_from_the_passed_now() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.vm.fail_uploads.store(true, Ordering::SeqCst);
+    fixture.vm.upload_advances_clock_secs.store(7, Ordering::SeqCst);
+    let spawn_at = finish_at + 1000.0;
+
+    assert_eq!(fixture.spawn_and_join(spawn_at), 1);
+    let delivery = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+    let failure = delivery.failure.expect("the upload failed");
+    assert_eq!(failure.next_attempt_at, Some(spawn_at + 7.0 + 30.0));
+    assert_eq!(delivery.updated_at, spawn_at + 7.0);
     fixture.relay.shutdown();
 }
 

@@ -145,8 +145,9 @@ impl Store {
         let mut failed = 0;
         for orphan in orphans.iter().filter(|delivery| !delivery.is_settled()) {
             let step = orphan.reached.next().unwrap_or(orphan.reached);
-            self.record_delivery_failure(&orphan.job_id, step, ORPHAN_DELIVERY_ERROR, true, now)?;
-            failed += 1;
+            if self.record_delivery_failure(&orphan.job_id, step, ORPHAN_DELIVERY_ERROR, true, now)?.is_some() {
+                failed += 1;
+            }
         }
         Ok(failed)
     }
@@ -218,16 +219,18 @@ impl Store {
         error: &str,
         permanent: bool,
         now: f64,
-    ) -> DbResult<Failure> {
+    ) -> DbResult<Option<Failure>> {
         let conn = self.conn();
-        let previous: i64 = conn
-            .query_row(
-                "select case when failed_step = ?2 then failures else 0 end from deliveries where job_id=?1",
-                params![job_id, step.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let current = conn
+            .query_row("select * from deliveries where job_id=?", [job_id], delivery_from_row)
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if current.reached >= step || current.is_settled() {
+            return Ok(None);
+        }
+        let previous = current.failure.as_ref().filter(|failure| failure.step == step).map_or(0, |failure| failure.failures);
         let failures = previous + 1;
         let exhausted = permanent || failures > MAX_RETRIES;
         let backoff_index = usize::try_from(failures - 1).unwrap_or(0).min(RETRY_BACKOFF_SEC.len() - 1);
@@ -236,7 +239,7 @@ impl Store {
             "update deliveries set failed_step=?1, error=?2, failures=?3, next_attempt_at=?4, updated_at=?5 where job_id=?6",
             params![step.as_str(), error, failures, next_attempt_at, now, job_id],
         )?;
-        Ok(Failure { step, error: error.to_string(), failures, next_attempt_at })
+        Ok(Some(Failure { step, error: error.to_string(), failures, next_attempt_at }))
     }
 
     pub fn set_delivery_outcome(&self, job_id: &str, outcome: &str) -> DbResult<()> {

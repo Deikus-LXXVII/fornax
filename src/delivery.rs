@@ -565,7 +565,13 @@ impl Engine {
         inserted.then(|| DeliveryClaim { inflight: Arc::clone(&self.delivery_inflight), job_id: job_id.to_string() })
     }
 
-    fn run_claimed_delivery(&self, delivery: Delivery, clock: &DeliveryClock) -> ToolResult<DeliveryProgress> {
+    fn run_claimed_delivery(&self, job_id: &str, clock: &DeliveryClock) -> ToolResult<DeliveryProgress> {
+        let Some(delivery) = self.store.get_delivery(job_id)? else {
+            return Ok(DeliveryProgress::NotReady(NotReady::NothingToDo));
+        };
+        if !delivery.is_due(clock.now()) {
+            return Ok(DeliveryProgress::NotReady(NotReady::NothingToDo));
+        }
         let Some(job) = self.store.get_job(&delivery.job_id)? else {
             return Ok(DeliveryProgress::NotReady(NotReady::JobMissing));
         };
@@ -611,39 +617,56 @@ impl Engine {
     }
 
     pub fn process_deliveries_at(&self, now: f64) -> ToolResult<usize> {
-        let clock = DeliveryClock::starting_at(now, &self.delivery_elapsed_source);
         let housekeeping_changed = self.deliveries_housekeeping(now)?;
-        let mut processed = 0;
-        for delivery in self.store.due_deliveries(now)? {
-            let Some(_claim) = self.claim_delivery(&delivery.job_id) else {
-                continue;
-            };
-            if self.run_claimed_delivery(delivery, &clock)?.changed_state() {
-                processed += 1;
-            }
-        }
+        let snapshots = self.store.due_deliveries(now)?;
+        let processed = self.process_snapshots(&snapshots, now)?;
         if processed > 0 || housekeeping_changed {
             self.waker.wake();
         }
         Ok(processed)
     }
 
+    pub fn process_delivery_snapshots_at(&self, snapshots: &[Delivery], now: f64) -> ToolResult<usize> {
+        let processed = self.process_snapshots(snapshots, now)?;
+        if processed > 0 {
+            self.waker.wake();
+        }
+        Ok(processed)
+    }
+
+    fn process_snapshots(&self, snapshots: &[Delivery], now: f64) -> ToolResult<usize> {
+        let clock = DeliveryClock::starting_at(now, &self.delivery_elapsed_source);
+        let mut processed = 0;
+        for snapshot in snapshots {
+            let Some(_claim) = self.claim_delivery(&snapshot.job_id) else {
+                continue;
+            };
+            if self.run_claimed_delivery(&snapshot.job_id, &clock)?.changed_state() {
+                processed += 1;
+            }
+        }
+        Ok(processed)
+    }
+
     pub fn spawn_due_deliveries(self: &Arc<Engine>, now: f64) -> ToolResult<usize> {
+        Ok(self.spawn_due_deliveries_joinable(now)?.len())
+    }
+
+    pub fn spawn_due_deliveries_joinable(self: &Arc<Engine>, now: f64) -> ToolResult<Vec<std::thread::JoinHandle<()>>> {
         if self.deliveries_housekeeping(now)? {
             self.waker.wake();
         }
-        let mut started = 0;
+        let mut workers = Vec::new();
         for delivery in self.store.due_deliveries(now)? {
-            let job_id = delivery.job_id.clone();
+            let job_id = delivery.job_id;
             let Some(claim) = self.claim_delivery(&job_id) else {
                 continue;
             };
-            started += 1;
             let engine = Arc::clone(self);
-            std::thread::spawn(move || {
+            workers.push(std::thread::spawn(move || {
                 let _claim = claim;
-                let clock = DeliveryClock::starting_at(now_ts(), &engine.delivery_elapsed_source);
-                match engine.run_claimed_delivery(delivery, &clock) {
+                let clock = DeliveryClock::starting_at(now, &engine.delivery_elapsed_source);
+                match engine.run_claimed_delivery(&job_id, &clock) {
                     Ok(progress) if progress.changed_state() => {
                         engine.waker.wake();
                         engine.delivery_waker.wake();
@@ -651,9 +674,9 @@ impl Engine {
                     Ok(_) => {}
                     Err(error) => eprintln!("fornax delivery {job_id} error: {error}"),
                 }
-            });
+            }));
         }
-        Ok(started)
+        Ok(workers)
     }
 
     fn drive_delivery(&self, mut delivery: Delivery, job_status: &str, session: &str, clock: &DeliveryClock) -> ToolResult<DeliveryProgress> {
@@ -662,7 +685,7 @@ impl Engine {
             let Some(step) = delivery.reached.next() else {
                 break;
             };
-            match self.run_delivery_step(&delivery, step, job_status, session) {
+            match self.run_delivery_step(&delivery, step, job_status, session, clock) {
                 Ok(()) => {
                     progress = DeliveryProgress::Advanced;
                     let Some(refreshed) = self.store.get_delivery(&delivery.job_id)? else {
@@ -671,13 +694,16 @@ impl Engine {
                     delivery = refreshed;
                 }
                 Err(failure) => {
-                    let recorded = self.store.record_delivery_failure(
+                    let Some(recorded) = self.store.record_delivery_failure(
                         &delivery.job_id,
                         step,
                         &truncate_chars(&failure.message, 400),
                         failure.permanent,
                         clock.now(),
-                    )?;
+                    )?
+                    else {
+                        return Ok(DeliveryProgress::NotReady(NotReady::NothingToDo));
+                    };
                     let outcome = if recorded.exhausted() { "gave up" } else { "will retry" };
                     eprintln!(
                         "fornax delivery {} step={} failures={} {outcome}: {}",
@@ -693,37 +719,44 @@ impl Engine {
         Ok(progress)
     }
 
-    fn run_delivery_step(&self, delivery: &Delivery, step: Stage, job_status: &str, session: &str) -> Result<(), StepFailure> {
+    fn run_delivery_step(
+        &self,
+        delivery: &Delivery,
+        step: Stage,
+        job_status: &str,
+        session: &str,
+        clock: &DeliveryClock,
+    ) -> Result<(), StepFailure> {
         match step {
             Stage::Pending => Ok(()),
-            Stage::TrainingCompleted => self.step_training_completed(delivery, job_status),
-            Stage::UploadedToRelay => self.step_upload(delivery, session),
-            Stage::ManifestVerified => self.step_manifest(delivery),
-            Stage::SyncedToDrive => self.step_sync(delivery),
-            Stage::DriveHashVerified => self.step_confirm_hash(delivery),
-            Stage::CleanupCompleted => self.step_cleanup(delivery),
+            Stage::TrainingCompleted => self.step_training_completed(delivery, job_status, clock),
+            Stage::UploadedToRelay => self.step_upload(delivery, session, clock),
+            Stage::ManifestVerified => self.step_manifest(delivery, clock),
+            Stage::SyncedToDrive => self.step_sync(delivery, clock),
+            Stage::DriveHashVerified => self.step_confirm_hash(delivery, clock),
+            Stage::CleanupCompleted => self.step_cleanup(delivery, clock),
         }
     }
 
-    fn advance(&self, delivery: &Delivery, from: Stage, to: Stage) -> Result<(), StepFailure> {
+    fn advance(&self, delivery: &Delivery, from: Stage, to: Stage, clock: &DeliveryClock) -> Result<(), StepFailure> {
         self.store
-            .advance_delivery(&delivery.job_id, from, to, now_ts())
+            .advance_delivery(&delivery.job_id, from, to, clock.now())
             .map(|_| ())
             .map_err(database_failure)
     }
 
-    fn step_training_completed(&self, delivery: &Delivery, job_status: &str) -> Result<(), StepFailure> {
+    fn step_training_completed(&self, delivery: &Delivery, job_status: &str, clock: &DeliveryClock) -> Result<(), StepFailure> {
         match job_status {
             "completed" | "failed" => {
                 self.store.set_delivery_outcome(&delivery.job_id, job_status).map_err(database_failure)?;
-                self.advance(delivery, Stage::Pending, Stage::TrainingCompleted)
+                self.advance(delivery, Stage::Pending, Stage::TrainingCompleted, clock)
             }
             "session_lost" => Err(StepFailure::permanent("the Colab session was lost before the outputs were uploaded")),
             other => Err(StepFailure::retryable(format!("job status '{other}' is not final"))),
         }
     }
 
-    fn step_upload(&self, delivery: &Delivery, session: &str) -> Result<(), StepFailure> {
+    fn step_upload(&self, delivery: &Delivery, session: &str, clock: &DeliveryClock) -> Result<(), StepFailure> {
         let listed = self.colab.list_sessions();
         if listed.ok && listed.find_active(session).is_none() {
             return Err(StepFailure::permanent(format!(
@@ -743,7 +776,7 @@ impl Engine {
             )));
         };
         if report["ok"].as_bool() == Some(true) {
-            return self.advance(delivery, Stage::TrainingCompleted, Stage::UploadedToRelay);
+            return self.advance(delivery, Stage::TrainingCompleted, Stage::UploadedToRelay, clock);
         }
         let detail = report["error"].as_str().filter(|text| !text.is_empty()).map(str::to_string).unwrap_or_else(|| {
             let failures = report["failures"].as_array().cloned().unwrap_or_default();
@@ -762,7 +795,7 @@ impl Engine {
         RelayClient::from_config(&self.cfg).map_err(StepFailure::retryable)
     }
 
-    fn step_manifest(&self, delivery: &Delivery) -> Result<(), StepFailure> {
+    fn step_manifest(&self, delivery: &Delivery, clock: &DeliveryClock) -> Result<(), StepFailure> {
         let client = self.relay_client()?;
         let status = client.status(&delivery.spec.relay_job_id).map_err(StepFailure::retryable)?;
         let results = status["results"].as_array().cloned().unwrap_or_default();
@@ -781,10 +814,10 @@ impl Engine {
                 listed.join(", ")
             )));
         }
-        self.advance(delivery, Stage::UploadedToRelay, Stage::ManifestVerified)
+        self.advance(delivery, Stage::UploadedToRelay, Stage::ManifestVerified, clock)
     }
 
-    fn step_sync(&self, delivery: &Delivery) -> Result<(), StepFailure> {
+    fn step_sync(&self, delivery: &Delivery, clock: &DeliveryClock) -> Result<(), StepFailure> {
         let client = self.relay_client()?;
         let report = client
             .sync_drive(&delivery.spec.relay_job_id, &json!({"drive_dest": delivery.spec.drive_dest, "cleanup": false}))
@@ -792,13 +825,13 @@ impl Engine {
         match report["verification"].as_str() {
             Some("hash") => {
                 self.store.set_delivery_verification(&delivery.job_id, "hash", &[]).map_err(database_failure)?;
-                self.advance(delivery, Stage::ManifestVerified, Stage::SyncedToDrive)
+                self.advance(delivery, Stage::ManifestVerified, Stage::SyncedToDrive, clock)
             }
             Some("size_only") => {
                 self.store
                     .set_delivery_verification(&delivery.job_id, "size_only", &[SIZE_ONLY_WARNING.to_string()])
                     .map_err(database_failure)?;
-                self.advance(delivery, Stage::ManifestVerified, Stage::SyncedToDrive)
+                self.advance(delivery, Stage::ManifestVerified, Stage::SyncedToDrive, clock)
             }
             other => Err(StepFailure::retryable(format!(
                 "Drive verification did not pass (verification={})",
@@ -807,21 +840,21 @@ impl Engine {
         }
     }
 
-    fn step_confirm_hash(&self, delivery: &Delivery) -> Result<(), StepFailure> {
+    fn step_confirm_hash(&self, delivery: &Delivery, clock: &DeliveryClock) -> Result<(), StepFailure> {
         if delivery.verification.as_deref() != Some("hash") {
             return Err(StepFailure::permanent("Drive copy is not hash-verified, so the relay copy is kept"));
         }
-        self.advance(delivery, Stage::SyncedToDrive, Stage::DriveHashVerified)
+        self.advance(delivery, Stage::SyncedToDrive, Stage::DriveHashVerified, clock)
     }
 
-    fn step_cleanup(&self, delivery: &Delivery) -> Result<(), StepFailure> {
+    fn step_cleanup(&self, delivery: &Delivery, clock: &DeliveryClock) -> Result<(), StepFailure> {
         let client = self.relay_client()?;
         match client.delete(&delivery.spec.relay_job_id) {
             Ok(_) => {}
             Err(message) if message.contains("HTTP 404") => {}
             Err(message) => return Err(StepFailure::retryable(message)),
         }
-        self.advance(delivery, Stage::DriveHashVerified, Stage::CleanupCompleted)
+        self.advance(delivery, Stage::DriveHashVerified, Stage::CleanupCompleted, clock)
     }
 
     pub fn job_payload_with_delivery(&self, job: &Job, now: f64) -> ToolResult<Value> {

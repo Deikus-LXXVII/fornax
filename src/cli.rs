@@ -332,7 +332,14 @@ fn status_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
 
 fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
     let artifacts = match args.value(&["--artifacts-json"]) {
-        Some(raw) => Some(serde_json::from_str::<Value>(&raw).map_err(|error| usage_error(&format!("--artifacts-json is not valid JSON: {error}")))?),
+        Some(raw) => {
+            let parsed = serde_json::from_str::<Value>(&raw)
+                .map_err(|error| usage_error(&format!("--artifacts-json is not valid JSON: {error}")))?;
+            if parsed.is_null() {
+                return Err(usage_error("--artifacts-json must be a JSON object; omit the flag to launch without delivery"));
+            }
+            Some(parsed)
+        }
         None => None,
     };
     let launch = LaunchArgs {

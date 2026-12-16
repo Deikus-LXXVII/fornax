@@ -203,6 +203,23 @@ fn cli_launch_artifacts_json_is_validated_and_status_job_shows_the_delivery() {
 }
 
 #[test]
+fn cli_launch_rejects_a_null_artifacts_value_with_and_without_a_daemon() {
+    let env = cli_env();
+    let launch_with_null = || run_cli(&env, &["launch", "-s", "s1", "--name", "x", "--command", "y", "--artifacts-json", "null"]);
+    let direct = launch_with_null();
+    assert_eq!(direct.status.code(), Some(2), "{}", String::from_utf8_lossy(&direct.stderr));
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("--artifacts-json"));
+    assert!(!env.cfg.db_path().exists(), "a rejected launch must not create a job");
+
+    let (_engine, colab, daemon, _state) = daemon_engine(&env, vec![live("s1", "T4")]);
+    let proxied = launch_with_null();
+    assert_eq!(proxied.status.code(), Some(2), "{}", String::from_utf8_lossy(&proxied.stderr));
+    assert!(String::from_utf8_lossy(&proxied.stderr).contains("--artifacts-json"));
+    assert_eq!(colab.with(|state| state.launch_scripts.len()), 0, "the daemon must not launch the job without delivery");
+    daemon.stop();
+}
+
+#[test]
 fn cli_status_extend_auto_stop_wakes_the_daemon() {
     let env = cli_env();
     let launched = run_cli(&env, &["launch", "-s", "s1", "--name", "extend", "--command", "echo hi", "--auto-stop"]);
