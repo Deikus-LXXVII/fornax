@@ -109,8 +109,8 @@ impl Waker {
         self.signal.notify_all();
     }
 
-    pub fn take_pending(&self) -> bool {
-        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    pub fn is_pending(&self) -> bool {
+        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn wait(&self, timeout: Duration) {

@@ -702,7 +702,7 @@ impl Engine {
                         clock.now(),
                     )?
                     else {
-                        return Ok(DeliveryProgress::NotReady(NotReady::NothingToDo));
+                        return Ok(progress);
                     };
                     let outcome = if recorded.exhausted() { "gave up" } else { "will retry" };
                     eprintln!(

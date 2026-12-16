@@ -675,7 +675,7 @@ fn running_jobs_are_not_due_so_the_delivery_loop_stays_idle() {
         "a running job has no due delivery however late it is"
     );
     assert!(
-        !fixture.engine.delivery_waker.take_pending(),
+        !fixture.engine.delivery_waker.is_pending(),
         "the delivery loop must not be woken by deliveries it could not advance"
     );
     assert_eq!(fixture.delivery_state(&job_id)["state"], "pending");
@@ -1090,6 +1090,22 @@ fn spawned_workers_schedule_retries_from_the_passed_now() {
     let delivery = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
     let failure = delivery.failure.expect("the upload failed");
     assert_eq!(failure.next_attempt_at, Some(spawn_at + 7.0 + 30.0));
+    assert_eq!(delivery.updated_at, spawn_at + 7.0);
+    fixture.relay.shutdown();
+}
+
+#[test]
+fn spawned_workers_stamp_advances_with_the_passed_now() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let (job_id, finish_at) = launch_and_finish(&fixture, json!(["model.bin"]));
+    fixture.vm.upload_advances_clock_secs.store(7, Ordering::SeqCst);
+    let spawn_at = finish_at + 1000.0;
+
+    assert_eq!(fixture.spawn_and_join(spawn_at), 1);
+    let delivery = fixture.engine.store.get_delivery(&job_id).unwrap().unwrap();
+    assert!(delivery.failure.is_none(), "{:?}", delivery.failure);
+    assert!(delivery.reached > Stage::UploadedToRelay, "{:?}", delivery.reached);
     assert_eq!(delivery.updated_at, spawn_at + 7.0);
     fixture.relay.shutdown();
 }
