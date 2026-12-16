@@ -337,6 +337,7 @@ fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         auto_stop: args.has("--auto-stop"),
         disable_idle_watchdog: args.has("--disable-idle-watchdog"),
         preflight: None,
+        experiment: None,
     };
     let socket = cfg.socket_path();
     if ipc::daemon_running(&socket) {

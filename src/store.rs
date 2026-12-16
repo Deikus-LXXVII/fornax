@@ -147,6 +147,12 @@ const JOB_MIGRATIONS: [(&str, &str); 18] = [
     ("preflight_json", "text"),
 ];
 
+const EXPERIMENT_JOB_MIGRATIONS: [(&str, &str); 3] = [
+    ("experiment_json", "text"),
+    ("telemetry_json", "text"),
+    ("card_json", "text"),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LossPoint {
     pub step: Option<i64>,
@@ -611,7 +617,7 @@ impl Store {
         &self.db_path
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -624,6 +630,10 @@ impl Store {
         for (column, declaration) in JOB_MIGRATIONS {
             ensure_column(&conn, "jobs", column, declaration)?;
         }
+        for (column, declaration) in EXPERIMENT_JOB_MIGRATIONS {
+            ensure_column(&conn, "jobs", column, declaration)?;
+        }
+        ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
         Ok(())
     }
 
@@ -645,12 +655,13 @@ impl Store {
             return Ok(());
         }
         self.conn().execute(
-            "insert into usage_snapshots(ts, balance_cu, active_assignments, rates_json) values(?,?,?,?)",
+            "insert into usage_snapshots(ts, balance_cu, active_assignments, rates_json, usage_rate_cu_per_hour) values(?,?,?,?,?)",
             params![
                 now,
                 usage.balance_cu,
                 usage.active_assignments,
-                Value::Object(usage.rates_cu_per_hour.clone()).to_string()
+                Value::Object(usage.rates_cu_per_hour.clone()).to_string(),
+                usage.usage_rate_cu_per_hour
             ],
         )?;
         Ok(())
@@ -660,7 +671,7 @@ impl Store {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "select ts, balance_cu, active_assignments, rates_json from usage_snapshots order by ts desc limit 1",
+                "select ts, balance_cu, active_assignments, rates_json, usage_rate_cu_per_hour from usage_snapshots order by ts desc limit 1",
                 [],
                 |row| {
                     Ok((
@@ -668,15 +679,17 @@ impl Store {
                         row.get::<_, Option<f64>>(1)?,
                         row.get::<_, Option<i64>>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<f64>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(ts, balance, assignments, rates)| {
+        Ok(row.map(|(ts, balance, assignments, rates, usage_rate)| {
             json!({
                 "ts": ts,
                 "balance_cu": balance,
                 "active_assignments": assignments,
+                "usage_rate_cu_per_hour": usage_rate,
                 "rates_cu_per_hour": rates
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .unwrap_or_else(|| json!({})),
