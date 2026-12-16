@@ -50,6 +50,7 @@ pub struct FakeState {
     pub stopped: Vec<String>,
     pub create_calls: Vec<(String, String, bool)>,
     pub usage_calls: usize,
+    pub usage_balances: VecDeque<f64>,
     pub list_calls: usize,
     pub capabilities_calls: usize,
     pub exec_calls: usize,
@@ -116,9 +117,10 @@ impl Colab for FakeColab {
     fn usage(&self) -> UsageInfo {
         self.with(|state| state.usage_calls += 1);
         let sessions = self.with(|state| state.sessions.len());
+        let balance = self.with(|state| state.usage_balances.pop_front()).unwrap_or(1234.5);
         let mut info = UsageInfo {
             ok: true,
-            balance_cu: Some(1234.5),
+            balance_cu: Some(balance),
             active_assignments: Some(sessions as i64),
             usage_rate_cu_per_hour: Some(9.59),
             ..UsageInfo::default()

@@ -1,3 +1,4 @@
+use crate::colab::rate_key;
 use crate::errors::{CapabilityValidationError, ValidationResult};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -51,7 +52,7 @@ pub fn spec_entries(tiers: &[String], rates: &Value) -> Vec<Value> {
                 "tier": tier,
                 "vram_gb": vram_gb,
                 "bandwidth_gb_s": bandwidth_gb_s,
-                "est_cu_per_hour": rates.get(tier.to_uppercase()).or_else(|| rates.get(tier)).and_then(Value::as_f64),
+                "est_cu_per_hour": rates.get(rate_key(tier)).and_then(Value::as_f64),
             })
         })
         .collect()

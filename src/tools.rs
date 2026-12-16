@@ -3,6 +3,7 @@ use crate::errors::CapabilityValidationError;
 use crate::engine::{append_warning, Engine, LaunchArgs, AUTO_STOP_DISABLED_WARNING};
 use crate::errors::{ToolError, ToolResult};
 use crate::overview::{compact_overview, full_overview};
+use crate::plan::{plan_job, PlanRequest};
 use crate::relay_client::{run_action, RELAY_ACTIONS};
 use crate::preflight::{
     checklist, request_hash, spec_entries, underuse_warnings, validate_preflight,
@@ -99,6 +100,14 @@ fn build_tools() -> Vec<Value> {
                         "type": "object",
                         "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (required: a relay job already staged on this session with a token that stays valid for at least an hour, and not used by another unsettled delivery), sync_on_finish (default true)}.",
                     },
+                    "preflight": {
+                        "type": "object",
+                        "description": "Optional. The same preflight object passed to fornax_wait_gpu (micro_batch_size, grad_accum_steps, expected_vram_gb, gradient_checkpointing, precision, why_not_smaller_tier). Kept with the job and written into its experiment card.",
+                    },
+                    "experiment": {
+                        "type": "object",
+                        "description": "Optional experiment metadata for the card: experiment_id, parent_experiment_id, project_id, thread_id, precision, micro_batch_size, dataset_digest, script_path or script_digest (default: SHA-256 of command), high_mem.",
+                    },
                 },
                 "required": ["session", "name", "command"],
                 "additionalProperties": false,
@@ -148,6 +157,22 @@ fn build_tools() -> Vec<Value> {
                     "session": {"type": "string", "description": "Active Colab session that should receive the helper and token (stage) or helper only (helper)"},
                 },
                 "required": ["action"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "fornax_plan_job",
+            "description": "Read-only plan before a run: recommends accelerator, high_mem and expected duration/CU from similar past experiment cards (same script digest first, then same project), stored CU rates and capacity history. Fewer than 2 similar runs means low confidence. Never allocates a VM or calls Colab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script_path": {"type": "string", "description": "Local script file; its SHA-256 identifies similar runs"},
+                    "script_digest": {"type": "string", "description": "SHA-256 hex of the script, as stored on experiment cards"},
+                    "accelerator_candidates": {"type": "array", "items": {"type": "string"}, "description": "Tiers to compare (default T4, L4, G4, A100, H100)"},
+                    "expected_vram_gb": {"type": "number", "description": "Peak VRAM per GPU in GB; defaults to the largest peak seen in similar runs"},
+                    "steps": {"type": "integer", "minimum": 1, "description": "Planned steps; scales durations observed per step"},
+                    "project_id": {"type": "string", "description": "Fallback similarity key when few runs share the script digest"},
+                },
                 "additionalProperties": false,
             },
         }),
@@ -359,8 +384,9 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
                 proc_pattern: arg_str(&args, "proc_pattern").to_string(),
                 auto_stop,
                 disable_idle_watchdog: arg_bool(&args, "disable_idle_watchdog", false),
-                preflight: None,
+                preflight: args.get("preflight").cloned(),
                 artifacts: args.get("artifacts").cloned(),
+                experiment: args.get("experiment").cloned(),
             })?;
             if !auto_stop {
                 append_warning(&mut launched, AUTO_STOP_DISABLED_WARNING);
@@ -408,6 +434,10 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
         }
         "fornax_stop_session" => Ok(engine.stop_session(arg_str(&args, "session"), now)?.to_json()),
         "fornax_relay" => run_action(&engine.cfg, engine.colab.as_ref(), &args),
+        "fornax_plan_job" => {
+            let request = PlanRequest::from_arguments(&args)?;
+            plan_job(&engine.store, &request, now)
+        }
         "fornax_capacity" => {
             let hours = arg_i64(&args, "hours").unwrap_or(168);
             Ok(engine.store.capacity_summary(hours, now)?)

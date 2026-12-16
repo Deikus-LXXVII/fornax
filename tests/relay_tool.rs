@@ -70,10 +70,10 @@ fn token_from_vm_scripts(colab: &FakeColab) -> String {
 }
 
 #[test]
-fn tool_list_has_ten_tools_and_relay_schema_is_strict() {
+fn tool_list_has_eleven_tools_and_relay_schema_is_strict() {
     let tools = tools_list();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
     assert!(names.contains(&"fornax_relay"));
     let relay = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "fornax_relay").unwrap();
     assert_eq!(

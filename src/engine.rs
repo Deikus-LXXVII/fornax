@@ -9,7 +9,9 @@ use crate::efficiency::{
     NOTIFIED_LOW_VRAM, WARMUP_SEC,
 };
 use crate::errors::{ToolError, ToolResult};
+use crate::experiment_card::{finished_card, launch_context, merge_card_into_record, ExperimentMeta};
 use crate::experiments::append_experiment;
+use crate::preflight::validate_preflight;
 use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
 use crate::scrub::scrub_colab_output;
 use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
@@ -146,6 +148,7 @@ pub struct LaunchArgs {
     pub disable_idle_watchdog: bool,
     pub preflight: Option<Value>,
     pub artifacts: Option<Value>,
+    pub experiment: Option<Value>,
 }
 
 pub struct Engine {
@@ -411,6 +414,7 @@ impl Engine {
                 if stopped.ok {
                     self.store.clear_stop_state(&session_name)?;
                     self.store.mark_session_stopped(&session_name, now)?;
+                    self.store.mark_running_jobs_stopped(&session_name)?;
                     state.last_probe.remove(&session_name);
                     auto_stopped.push(session_name);
                 }
@@ -444,6 +448,9 @@ impl Engine {
             };
             eprintln!("fornax job {} session={} transition={label}", job.job_id, job.session_name);
             self.delivery_waker.wake();
+            if let Some(gpu) = vm_probe.and_then(|vm| vm.gpus.first()) {
+                self.store.record_job_sample(&job.job_id, now, gpu.util_pct, gpu.vram_used_mb)?;
+            }
         }
         match transition {
             Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
@@ -455,6 +462,18 @@ impl Engine {
             None if job.status == "running" => self.run_watchdogs(job, vm_probe, now),
             None => Ok(0),
         }
+    }
+
+    fn resolve_launch_accelerator(&self, session: &str) -> String {
+        let stored = self.session_accelerator(session);
+        if !stored.is_empty() {
+            return stored;
+        }
+        self.colab
+            .list_sessions()
+            .find_active(session)
+            .map(|live| live.accelerator.clone())
+            .unwrap_or_default()
     }
 
     fn session_accelerator(&self, session: &str) -> String {
@@ -510,8 +529,20 @@ impl Engine {
         Ok(usize::from(delivered))
     }
 
+    fn snapshot_usage_after(&self, finished_at: f64, now: f64) {
+        let latest_ts = self.store.latest_usage().ok().flatten().and_then(|usage| usage["ts"].as_f64());
+        if latest_ts.is_some_and(|ts| ts >= finished_at) {
+            return;
+        }
+        let usage = self.colab.usage();
+        if usage.ok {
+            let _ = self.store.record_usage(&usage, now.max(finished_at));
+        }
+    }
+
     fn archive_job(&self, job: &Job, event: &str, now: f64) {
         let end = job.finished_at.unwrap_or(now);
+        self.snapshot_usage_after(end, now);
         let record = json!({
             "ts": iso_utc(now),
             "event": event,
@@ -532,6 +563,11 @@ impl Engine {
             "efficiency_hint": job.efficiency.hint,
             "last_line": truncate_chars(&scrub_colab_output(&job.last_line), 240),
         });
+        let mut record = record;
+        if let Some(card) = finished_card(&self.store, job, event, &self.session_accelerator(&job.session_name), now) {
+            merge_card_into_record(&mut record, &card);
+            let _ = self.store.set_job_card(&job.job_id, &card);
+        }
         if let Err(error) = append_experiment(&self.cfg.experiments_dir(), &record, now) {
             let failures = self.journal_write_failures.fetch_add(1, Ordering::SeqCst) + 1;
             eprintln!(
@@ -580,6 +616,10 @@ impl Engine {
         let accelerator = self.session_accelerator(&job.session_name);
         let mut changed = false;
         let mut sent = 0usize;
+
+        if let Some(gpu) = vm_probe.and_then(|vm| vm.gpus.first()) {
+            self.store.record_job_sample(&job.job_id, now, gpu.util_pct, gpu.vram_used_mb)?;
+        }
 
         if let Some(vm) = vm_probe {
             sent += self.watch_idle(&mut job, vm, &accelerator, age, now, &mut changed)?;
@@ -753,6 +793,16 @@ impl Engine {
             .is_some()
             .then(|| self.artifact_launch_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let clean_session = self.verify_active_session(&requested_session)?;
+        let experiment_meta = ExperimentMeta::from_value(args.experiment.as_ref())?;
+        let script_digest = experiment_meta.resolve_script_digest(&args.command)?;
+        let accelerator = self.resolve_launch_accelerator(&clean_session);
+        let validated_preflight = match args.preflight.as_ref().filter(|value| !value.is_null()) {
+            Some(raw) => {
+                let tiers = vec![if accelerator.is_empty() { "GPU".to_string() } else { accelerator.clone() }];
+                Some(validate_preflight(Some(raw), &tiers)?.to_json())
+            }
+            None => None,
+        };
         let job_id = format!("job-{}", random_hex(5));
         let artifact_spec = match &args.artifacts {
             Some(raw) => {
@@ -792,7 +842,8 @@ impl Engine {
             Err(error) => return Err(error.into()),
         };
         let launcher_pid = parse_launcher_pid(&result.stdout);
-        let created = self.store.create_job_and_clear_stop_state(
+        let experiment_context = launch_context(&experiment_meta, &job_id, &script_digest, &accelerator);
+        let job = self.store.create_job_and_clear_stop_state(
             NewJob {
                 job_id: Some(job_id.clone()),
                 name: args.name.trim().to_string(),
@@ -805,12 +856,12 @@ impl Engine {
                 auto_stop: args.auto_stop,
                 launcher_pid,
                 disable_idle_watchdog: args.disable_idle_watchdog,
-                preflight: args.preflight,
+                preflight: validated_preflight,
             },
             artifact_spec.as_ref(),
             now_ts(),
-        );
-        let job = created?;
+        )?;
+        self.store.set_job_experiment(&job.job_id, &experiment_context)?;
         self.waker.wake();
         let mut response = json!({
             "launched": true,
@@ -864,6 +915,7 @@ impl Engine {
         if outcome.ok {
             self.store.clear_stop_state(&clean)?;
             self.store.mark_session_stopped(&clean, now)?;
+            self.store.mark_running_jobs_stopped(&clean)?;
         }
         Ok(outcome)
     }

@@ -1132,3 +1132,45 @@ fn job_and_delivery_rows_are_written_in_one_transaction() {
     assert!(store.create_job_and_clear_stop_state(new_job(), Some(&spec), 1.0).is_err());
     assert!(store.get_job("job-tx").unwrap().is_none(), "a failed delivery insert must roll the job back");
 }
+
+#[test]
+fn a_launch_with_artifacts_and_an_experiment_writes_the_card_and_still_delivers() {
+    let fixture = fixture(|_| {});
+    fixture.write_outputs(&[("model.bin", "weights")]);
+    let launched = call_tool(
+        &fixture.engine,
+        "fornax_launch_job",
+        &json!({
+            "session": SESSION,
+            "name": "train",
+            "command": "python train.py",
+            "artifacts": fixture.standard_artifacts(json!(["model.bin"])),
+            "experiment": {"experiment_id": "exp-merged-1", "project_id": "proj-a"},
+            "preflight": {
+                "micro_batch_size": 16,
+                "grad_accum_steps": 2,
+                "expected_vram_gb": 60.0,
+                "gradient_checkpointing": false,
+                "precision": "bf16",
+                "why_not_smaller_tier": "needs 60 GB of activations",
+            },
+        }),
+    )
+    .unwrap();
+    assert_eq!(launched["delivery"]["state"], "pending");
+    let job_id = launched["job"]["job_id"].as_str().unwrap().to_string();
+    let finish_at = fixture.finish_job(&job_id, launched["job"]["created_at"].as_f64().unwrap());
+
+    let cards = fixture.engine.store.list_experiment_cards(10).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["experiment_id"], "exp-merged-1");
+    assert_eq!(cards[0]["job_id"], json!(job_id));
+    assert_eq!(cards[0]["outcome"], "succeeded");
+
+    fixture.engine.process_deliveries_at(finish_at + 1.0).unwrap();
+    let done = fixture.delivery_state(&job_id);
+    assert_eq!(done["state"], "cleanup_completed", "{done}");
+    assert_eq!(std::fs::read(fixture.drive_file("model.bin")).unwrap(), b"weights");
+    assert_eq!(fixture.engine.store.list_experiment_cards(10).unwrap().len(), 1);
+    fixture.relay.shutdown();
+}

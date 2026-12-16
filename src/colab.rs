@@ -114,6 +114,10 @@ impl UsageInfo {
     }
 }
 
+pub fn rate_key(tier: &str) -> String {
+    tier.trim().to_uppercase()
+}
+
 pub fn parse_usage_output(text: &str) -> UsageInfo {
     let mut info = UsageInfo {
         raw: truncate_chars(text, 2000),
@@ -143,7 +147,7 @@ pub fn parse_usage_output(text: &str) -> UsageInfo {
         }
         if let Some(captures) = TIER_RATE_RE.captures(line) {
             if let Ok(rate) = captures[2].parse::<f64>() {
-                info.rates_cu_per_hour.insert(captures[1].to_uppercase(), json!(rate));
+                info.rates_cu_per_hour.insert(rate_key(&captures[1]), json!(rate));
             }
         }
     }
