@@ -247,6 +247,9 @@ fn evaluate_candidate(
     let plain_samples: Vec<(f64, bool)> =
         succeeded.iter().filter_map(|picked| Some((positive_duration(picked)?, picked.by_digest))).collect();
     let steps_scale = request.steps.filter(|_| !per_step_samples.is_empty()).map(|steps| steps as f64);
+    if request.steps.is_some() && steps_scale.is_none() && !succeeded.is_empty() {
+        warnings.push(format!("No similar run on {tier} recorded steps; the requested steps were not applied to its duration."));
+    }
     let duration_pool: Vec<(f64, bool)> = match steps_scale {
         Some(steps) => per_step_samples.iter().map(|(per_step, by_digest)| (per_step * steps, *by_digest)).collect(),
         None => plain_samples,

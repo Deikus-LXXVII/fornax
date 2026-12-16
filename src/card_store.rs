@@ -137,7 +137,13 @@ impl Store {
         let (Some((before_ts, before_balance)), Some((after_ts, after_balance))) = (before, after) else {
             return Ok(None);
         };
-        if after_balance > before_balance {
+        let mut window_statement = conn.prepare(
+            "select balance_cu from usage_snapshots where ts >= ? and ts <= ? and balance_cu is not null order by ts asc",
+        )?;
+        let window_balances = window_statement
+            .query_map(params![before_ts, after_ts], |row| row.get::<_, f64>(0))?
+            .collect::<DbResult<Vec<_>>>()?;
+        if window_balances.windows(2).any(|pair| pair[1] > pair[0]) || after_balance > before_balance {
             return Ok(None);
         }
         let other_jobs: i64 = conn.query_row(
@@ -146,7 +152,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let crowded_snapshots: i64 = conn.query_row(
-            "select count(*) from usage_snapshots where ts >= ? and ts <= ? and active_assignments > 1",
+            "select count(*) from usage_snapshots where ts >= ? and ts <= ? and (active_assignments is null or active_assignments > 1)",
             params![before_ts, after_ts],
             |row| row.get(0),
         )?;

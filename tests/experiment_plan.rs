@@ -548,6 +548,45 @@ fn balance_delta_between_rejects_top_ups_other_jobs_and_crowded_snapshots() {
 }
 
 #[test]
+fn balance_delta_between_rejects_mid_run_top_ups_and_unknown_assignment_counts() {
+    let new_job = NewJob {
+        job_id: Some("mine".into()),
+        name: "mine".into(),
+        session_name: "vm-a".into(),
+        command: "python x.py".into(),
+        ..Default::default()
+    };
+    let topped_mid_run = Store::open_in_memory().unwrap();
+    topped_mid_run.create_job(new_job.clone(), 1000.0).unwrap();
+    snapshot(&topped_mid_run, 990.0, 100.0, 1);
+    snapshot(&topped_mid_run, 2000.0, 98.0, 1);
+    snapshot(&topped_mid_run, 2120.0, 101.0, 1);
+    snapshot(&topped_mid_run, 5010.0, 96.0, 1);
+    assert_eq!(topped_mid_run.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), None);
+
+    let unknown_assignments = Store::open_in_memory().unwrap();
+    unknown_assignments.create_job(new_job, 1000.0).unwrap();
+    snapshot(&unknown_assignments, 990.0, 100.0, 1);
+    let usage = UsageInfo { ok: true, balance_cu: Some(98.0), active_assignments: None, ..UsageInfo::default() };
+    unknown_assignments.record_usage(&usage, 3000.0).unwrap();
+    snapshot(&unknown_assignments, 5010.0, 96.0, 1);
+    assert_eq!(unknown_assignments.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), None);
+}
+
+#[test]
+fn requested_steps_that_cannot_be_applied_produce_a_warning() {
+    let h = plan_harness();
+    let digest = "cd".repeat(32);
+    for index in 0..3 {
+        let id = format!("stepless-{index}");
+        seed_card(&h.engine.store, &id, seeded_card(&id, &digest, "L4", 1_000.0, "succeeded"), 1_800_100_000.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "steps": 5000, "accelerator_candidates": ["L4"]}));
+    let warnings = result["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|warning| warning.as_str().unwrap().contains("steps were not applied")), "{warnings:?}");
+}
+
+#[test]
 fn the_poll_that_finishes_a_job_still_records_its_gpu_sample() {
     let h = harness(vec![live("train-1", "A100")]);
     let (job_id, created) = launch(&h, "train-1", "lastsample", false);
