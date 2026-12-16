@@ -40,13 +40,6 @@ impl Store {
         })
     }
 
-    pub fn set_job_experiment(&self, job_id: &str, experiment: &Value) -> DbResult<()> {
-        self.conn().execute(
-            "update jobs set experiment_json=? where job_id=?",
-            params![experiment.to_string(), job_id],
-        )?;
-        Ok(())
-    }
 
     pub fn record_job_sample(&self, job_id: &str, ts: f64, util_pct: Option<f64>, vram_used_mb: Option<f64>) -> DbResult<()> {
         let conn = self.conn();

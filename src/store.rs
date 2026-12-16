@@ -493,6 +493,7 @@ pub struct NewJob {
     pub launcher_pid: Option<i64>,
     pub disable_idle_watchdog: bool,
     pub preflight: Option<Value>,
+    pub experiment: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -573,6 +574,34 @@ fn normalize_accelerator(raw: &str) -> String {
     } else {
         raw.to_uppercase()
     }
+}
+
+fn insert_job_row(conn: &Connection, job_id: &str, new_job: &NewJob, now: f64) -> DbResult<()> {
+    conn.execute(
+        "insert into jobs(job_id, name, session_name, command, progress_path, log_path, proc_pattern, done_marker,
+            launcher_pid, missed_probes, auto_stop, stop_pending, status, created_at, updated_at, alerts_json,
+            log_tail_json, auto_stop_grace_sec, disable_idle_watchdog, preflight_json, experiment_json)
+         values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]',?,?,?,?)",
+        params![
+            job_id,
+            new_job.name,
+            new_job.session_name,
+            scrub_colab_output(&new_job.command),
+            new_job.progress_path,
+            new_job.log_path,
+            new_job.proc_pattern,
+            new_job.done_marker,
+            new_job.launcher_pid,
+            i64::from(new_job.auto_stop),
+            now,
+            now,
+            BASE_GRACE_SEC,
+            i64::from(new_job.disable_idle_watchdog),
+            opt_json_text(&new_job.preflight),
+            opt_json_text(&new_job.experiment),
+        ],
+    )?;
+    Ok(())
 }
 
 fn opt_json_text(value: &Option<Value>) -> Option<String> {
@@ -939,62 +968,18 @@ impl Store {
     }
 
     pub fn create_job(&self, new_job: NewJob, now: f64) -> DbResult<Job> {
-        let job_id = new_job.job_id.unwrap_or_else(|| format!("job-{}", random_hex(5)));
-        self.conn().execute(
-            "insert into jobs(job_id, name, session_name, command, progress_path, log_path, proc_pattern, done_marker,
-                launcher_pid, missed_probes, auto_stop, stop_pending, status, created_at, updated_at, alerts_json,
-                log_tail_json, auto_stop_grace_sec, disable_idle_watchdog, preflight_json)
-             values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]',?,?,?)",
-            params![
-                job_id,
-                new_job.name,
-                new_job.session_name,
-                scrub_colab_output(&new_job.command),
-                new_job.progress_path,
-                new_job.log_path,
-                new_job.proc_pattern,
-                new_job.done_marker,
-                new_job.launcher_pid,
-                i64::from(new_job.auto_stop),
-                now,
-                now,
-                BASE_GRACE_SEC,
-                i64::from(new_job.disable_idle_watchdog),
-                opt_json_text(&new_job.preflight),
-            ],
-        )?;
+        let job_id = new_job.job_id.clone().unwrap_or_else(|| format!("job-{}", random_hex(5)));
+        insert_job_row(&self.conn(), &job_id, &new_job, now)?;
         Ok(self.get_job(&job_id)?.expect("inserted job exists"))
     }
 
     pub fn create_job_and_clear_stop_state(&self, new_job: NewJob, artifacts: Option<&ArtifactSpec>, now: f64) -> DbResult<Job> {
-        let job_id = new_job.job_id.unwrap_or_else(|| format!("job-{}", random_hex(5)));
+        let job_id = new_job.job_id.clone().unwrap_or_else(|| format!("job-{}", random_hex(5)));
         let session = new_job.session_name.clone();
         {
             let mut conn = self.conn();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "insert into jobs(job_id, name, session_name, command, progress_path, log_path, proc_pattern, done_marker,
-                    launcher_pid, missed_probes, auto_stop, stop_pending, status, created_at, updated_at, alerts_json,
-                    log_tail_json, auto_stop_grace_sec, disable_idle_watchdog, preflight_json)
-                 values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]',?,?,?)",
-                params![
-                    job_id,
-                    new_job.name,
-                    session,
-                    scrub_colab_output(&new_job.command),
-                    new_job.progress_path,
-                    new_job.log_path,
-                    new_job.proc_pattern,
-                    new_job.done_marker,
-                    new_job.launcher_pid,
-                    i64::from(new_job.auto_stop),
-                    now,
-                    now,
-                    BASE_GRACE_SEC,
-                    i64::from(new_job.disable_idle_watchdog),
-                    opt_json_text(&new_job.preflight),
-                ],
-            )?;
+            insert_job_row(&tx, &job_id, &new_job, now)?;
             tx.execute(
                 "update jobs set stop_pending=0, stop_after_ts=null, warn_before_stop=0, auto_stop_warned_at=null where session_name=? and job_id!=? and stop_pending=1",
                 params![session, job_id],

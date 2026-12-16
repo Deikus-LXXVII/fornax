@@ -857,11 +857,11 @@ impl Engine {
                 launcher_pid,
                 disable_idle_watchdog: args.disable_idle_watchdog,
                 preflight: validated_preflight,
+                experiment: Some(experiment_context),
             },
             artifact_spec.as_ref(),
             now_ts(),
         )?;
-        self.store.set_job_experiment(&job.job_id, &experiment_context)?;
         self.waker.wake();
         let mut response = json!({
             "launched": true,

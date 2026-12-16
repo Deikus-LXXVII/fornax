@@ -12,9 +12,9 @@
 
 ### Experiment planning
 
-- New `fornax_plan_job` tool (eleven tools in total) forecasts duration and CU cost per accelerator tier from earlier similar runs, using recorded `usage_rate_cu_per_hour` or the balance change over a run when only that job used the account. It warns when the requested steps cannot be applied.
-- `fornax_launch_job` accepts `experiment` and archives each finished job as an experiment card (schema 2) with its telemetry.
-- The overview keeps `usage_rate_cu_per_hour` from the latest usage snapshot.
+- New read-only `fornax_plan_job` tool (eleven tools in total). For each candidate accelerator it recommends `high_mem` and gives an expected duration and CU from similar past experiment cards (same script digest first, then same project), the stored per-tier `rates_cu_per_hour` and capacity history. Without a stored rate for a tier it uses the median `estimated_cu` of similar runs. Fewer than 2 similar runs means low confidence, and it warns when the requested `steps` cannot be applied. It never allocates a VM or calls Colab.
+- `fornax_launch_job` accepts `experiment` (experiment metadata) and `preflight`. Each finished job is archived as an experiment card (schema 2) with its telemetry. The card's CU estimate uses the per-tier rate and falls back to the account balance change over the run, but only when no other job overlapped it, the balance did not rise during the run and every snapshot knows its assignment count.
+- `fornax_overview(verbose=true)` shows `usage_rate_cu_per_hour` from the latest usage snapshot.
 
 ### Fixes
 

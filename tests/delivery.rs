@@ -1127,7 +1127,11 @@ fn job_and_delivery_rows_are_written_in_one_transaction() {
         launcher_pid: None,
         disable_idle_watchdog: false,
         preflight: None,
+        experiment: Some(json!({"experiment_id": "exp-tx"})),
     };
+    let kept = Store::open_in_memory().unwrap();
+    kept.create_job_and_clear_stop_state(new_job(), Some(&spec), 1.0).unwrap();
+    assert_eq!(kept.job_experiment_state("job-tx").unwrap().experiment, Some(json!({"experiment_id": "exp-tx"})));
     store.execute_raw("drop table deliveries").unwrap();
     assert!(store.create_job_and_clear_stop_state(new_job(), Some(&spec), 1.0).is_err());
     assert!(store.get_job("job-tx").unwrap().is_none(), "a failed delivery insert must roll the job back");
