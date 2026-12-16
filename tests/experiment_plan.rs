@@ -456,3 +456,238 @@ fn plan_never_reaches_the_allocation_path() {
     assert_eq!(colab_activity(&h), before);
     assert!(h.colab.with(|state| state.create_calls.is_empty() && state.stopped.is_empty()));
 }
+
+fn snapshot(store: &Store, ts: f64, balance: f64, assignments: i64) {
+    let usage = UsageInfo { ok: true, balance_cu: Some(balance), active_assignments: Some(assignments), ..UsageInfo::default() };
+    store.record_usage(&usage, ts).unwrap();
+}
+
+fn finish_t4_job_with_balances(h: &Harness, session: &str, balances: &[f64]) -> (String, f64) {
+    h.colab.with(|state| state.usage_balances = balances.iter().copied().collect());
+    let (job_id, created) = launch(h, session, "t4job", false);
+    snapshot(&h.engine.store, created - 10.0, 100.0, 1);
+    let running = job_probe(true, &running_log(&job_id, &["step 1"]));
+    set_single_job_probe(h, session, gpu_probe(50.0, 1000.0, 15_360.0, 10.0, json!({})), &job_id, running.clone());
+    h.engine.poll_at(created + 10.0).unwrap();
+    set_single_job_probe(h, session, gpu_probe(50.0, 1000.0, 15_360.0, 10.0, json!({})), &job_id, running);
+    h.engine.poll_at(created + 3500.0).unwrap();
+    set_single_job_probe(h, session, gpu_probe(50.0, 1000.0, 15_360.0, 10.0, json!({})), &job_id, finished_probe(&job_id));
+    h.engine.poll_at(created + 3560.0).unwrap();
+    (job_id, created)
+}
+
+fn card_for(h: &Harness, job_id: &str) -> Value {
+    h.engine
+        .store
+        .list_experiment_cards(20)
+        .unwrap()
+        .into_iter()
+        .find(|card| card["job_id"] == json!(job_id))
+        .expect("card for job")
+}
+
+#[test]
+fn finishing_a_job_takes_a_usage_snapshot_so_balance_delta_can_be_computed() {
+    let h = harness(vec![live("t4-vm", "T4")]);
+    let (job_id, _) = finish_t4_job_with_balances(&h, "t4-vm", &[99.5, 98.8, 98.0]);
+    let card = card_for(&h, &job_id);
+    assert_eq!(card["cu_estimate_basis"], "balance_delta");
+    assert_eq!(card["estimated_cu"], json!(2.0));
+}
+
+#[test]
+fn a_balance_increase_during_the_job_is_not_recorded_as_zero_cu() {
+    let h = harness(vec![live("t4-vm", "T4")]);
+    let (job_id, _) = finish_t4_job_with_balances(&h, "t4-vm", &[99.5, 100.0, 150.0]);
+    let card = card_for(&h, &job_id);
+    assert!(card["estimated_cu"].is_null(), "{card}");
+    assert!(card.get("cu_estimate_basis").is_none(), "{card}");
+}
+
+#[test]
+fn balance_delta_is_skipped_when_another_vm_was_active_in_the_window() {
+    let h = harness(vec![live("t4-a", "T4"), live("t4-b", "T4")]);
+    let (other_id, _) = launch(&h, "t4-b", "other", false);
+    let (job_id, _) = finish_t4_job_with_balances(&h, "t4-a", &[99.5, 98.8, 98.0]);
+    assert_ne!(other_id, job_id);
+    let card = card_for(&h, &job_id);
+    assert!(card["estimated_cu"].is_null(), "{card}");
+}
+
+#[test]
+fn balance_delta_between_rejects_top_ups_other_jobs_and_crowded_snapshots() {
+    let store = Store::open_in_memory().unwrap();
+    let new_job = |id: &str, session: &str| NewJob {
+        job_id: Some(id.into()),
+        name: id.into(),
+        session_name: session.into(),
+        command: "python x.py".into(),
+        ..Default::default()
+    };
+    store.create_job(new_job("mine", "vm-a"), 1000.0).unwrap();
+    snapshot(&store, 990.0, 100.0, 1);
+    snapshot(&store, 5010.0, 96.0, 1);
+    assert_eq!(store.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), Some(4.0));
+
+    snapshot(&store, 5020.0, 200.0, 1);
+    let topped_up = Store::open_in_memory().unwrap();
+    topped_up.create_job(new_job("mine", "vm-a"), 1000.0).unwrap();
+    snapshot(&topped_up, 990.0, 100.0, 1);
+    snapshot(&topped_up, 5010.0, 140.0, 1);
+    assert_eq!(topped_up.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), None);
+
+    store.create_job(new_job("neighbour", "vm-b"), 2000.0).unwrap();
+    assert_eq!(store.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), None);
+
+    let crowded = Store::open_in_memory().unwrap();
+    crowded.create_job(new_job("mine", "vm-a"), 1000.0).unwrap();
+    snapshot(&crowded, 990.0, 100.0, 1);
+    snapshot(&crowded, 3000.0, 98.0, 2);
+    snapshot(&crowded, 5010.0, 96.0, 1);
+    assert_eq!(crowded.balance_delta_between("mine", 1000.0, 5000.0, 240.0).unwrap(), None);
+}
+
+#[test]
+fn the_poll_that_finishes_a_job_still_records_its_gpu_sample() {
+    let h = harness(vec![live("train-1", "A100")]);
+    let (job_id, created) = launch(&h, "train-1", "lastsample", false);
+    set_single_job_probe(&h, "train-1", gpu_probe(77.0, 40_960.0, 81_920.0, 30.0, json!({})), &job_id, finished_probe(&job_id));
+    h.engine.poll_at(created + 600.0).unwrap();
+    let card = card_for(&h, &job_id);
+    assert_eq!(card["observed_peak_vram_gb"], json!(40.0));
+    assert_eq!(card["observed_gpu_util_avg"], json!(77.0));
+}
+
+#[test]
+fn retried_jobs_sharing_an_experiment_id_keep_separate_cards() {
+    let h = harness(vec![live("train-1", "A100")]);
+    let experiment = json!({"experiment_id": "exp-retry", "script_digest": "ab".repeat(32)});
+    let (first, created) = launch_with(&h, "train-1", "retry-a", None, Some(experiment.clone()));
+    run_to_completion(&h, "train-1", &first, created, 600.0, 20_480.0, 70.0);
+    let (second, created_again) = launch_with(&h, "train-1", "retry-b", None, Some(experiment));
+    run_to_completion(&h, "train-1", &second, created_again, 600.0, 20_480.0, 70.0);
+    let cards = h.engine.store.list_experiment_cards(10).unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| card["experiment_id"] == "exp-retry"));
+    assert_eq!(card_for(&h, &first)["job_id"], json!(first));
+    assert_eq!(card_for(&h, &second)["job_id"], json!(second));
+}
+
+#[test]
+fn tpu_candidates_use_stored_rates_whatever_their_case() {
+    let h = harness(vec![]);
+    let mut usage = UsageInfo { ok: true, balance_cu: Some(10.0), ..UsageInfo::default() };
+    usage.rates_cu_per_hour.insert(fornax::colab::rate_key("v5e1"), json!(1.2));
+    h.engine.store.record_usage(&usage, 1_800_000_000.0).unwrap();
+    let digest = "cd".repeat(32);
+    for index in 0..2 {
+        let id = format!("tpu-{index}");
+        seed_card(&h.engine.store, &id, seeded_card(&id, &digest, "v5e1", 3600.0, "succeeded"), 1_800_100_000.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "accelerator_candidates": ["v5e1", "V5E1"]}));
+    let tpu = &result["candidates"][0];
+    assert_eq!(result["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(tpu["hourly_rate_cu"], json!(1.2));
+    assert_eq!(tpu["expected_cu"], json!(1.2));
+    let specs = fornax::preflight::spec_entries(&["v5e1".to_string()], &json!({"V5E1": 1.2}));
+    assert_eq!(specs[0]["est_cu_per_hour"], json!(1.2));
+}
+
+#[test]
+fn duration_range_is_scaled_by_steps_like_the_point_estimate() {
+    let h = plan_harness();
+    let digest = "cd".repeat(32);
+    for (index, duration) in [1_000.0, 1_000.0, 2_000.0].into_iter().enumerate() {
+        let id = format!("scaled-{index}");
+        let mut card = seeded_card(&id, &digest, "L4", duration, "succeeded");
+        card["steps"] = json!(100);
+        seed_card(&h.engine.store, &id, card, 1_800_100_000.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "steps": 300, "accelerator_candidates": ["L4"]}));
+    let l4 = &result["candidates"][0];
+    assert_eq!(l4["expected_duration_sec"], json!(3000.0));
+    assert_eq!(l4["expected_duration_range_sec"], json!([3000.0, 6000.0]));
+}
+
+fn with_job_id(mut card: Value, job_id: &str) -> Value {
+    card["job_id"] = json!(job_id);
+    card
+}
+
+#[test]
+fn similar_runs_are_deduplicated_by_job_id_not_experiment_id() {
+    let h = plan_harness();
+    let store = &h.engine.store;
+    let digest = "cd".repeat(32);
+    seed_card(store, "first", with_job_id(seeded_card("exp-retry", &digest, "L4", 1_000.0, "succeeded"), "job-1"), 1_800_100_000.0);
+    seed_card(store, "second", with_job_id(seeded_card("exp-retry", &"ee".repeat(32), "L4", 1_200.0, "succeeded"), "job-2"), 1_800_100_100.0);
+    let result = plan(&h, json!({"script_digest": digest, "project_id": "proj-a", "accelerator_candidates": ["L4"]}));
+    assert_eq!(result["similarity"]["matched_runs"], json!(2));
+    assert_eq!(result["similarity"]["basis"], "script_digest+project");
+}
+
+#[test]
+fn project_fallback_counts_only_succeeded_digest_runs() {
+    let h = plan_harness();
+    let store = &h.engine.store;
+    let digest = "cd".repeat(32);
+    for index in 0..3 {
+        let id = format!("failed-{index}");
+        seed_card(store, &id, with_job_id(seeded_card(&id, &digest, "L4", 100.0, "failed"), &id), 1_800_100_000.0 + index as f64);
+    }
+    for index in 0..2 {
+        let id = format!("proj-{index}");
+        seed_card(store, &id, with_job_id(seeded_card(&id, &"ee".repeat(32), "L4", 2_000.0, "succeeded"), &id), 1_800_100_100.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "project_id": "proj-a", "accelerator_candidates": ["L4"]}));
+    assert_eq!(result["similarity"]["basis"], "script_digest+project");
+    assert_eq!(result["similarity"]["matched_runs"], json!(5));
+    assert_eq!(result["candidates"][0]["duration_samples"], json!(2));
+    assert_eq!(result["candidates"][0]["confidence"], "medium");
+}
+
+#[test]
+fn basis_names_digest_only_when_the_project_adds_nothing() {
+    let h = plan_harness();
+    let digest = "cd".repeat(32);
+    seed_card(&h.engine.store, "solo", with_job_id(seeded_card("solo", &digest, "L4", 1_000.0, "succeeded"), "solo"), 1_800_100_000.0);
+    let result = plan(&h, json!({"script_digest": digest, "project_id": "proj-a", "accelerator_candidates": ["L4"]}));
+    assert_eq!(result["similarity"]["basis"], "script_digest");
+}
+
+#[test]
+fn confidence_counts_only_the_samples_that_feed_the_estimate() {
+    let h = plan_harness();
+    let digest = "cd".repeat(32);
+    for index in 0..5 {
+        let id = format!("mixed-{index}");
+        let duration = if index == 0 { 1_000.0 } else { 0.0 };
+        let mut card = seeded_card(&id, &digest, "L4", duration, "succeeded");
+        card["steps"] = json!(100);
+        seed_card(&h.engine.store, &id, card, 1_800_100_000.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "steps": 100, "accelerator_candidates": ["L4"]}));
+    let l4 = &result["candidates"][0];
+    assert_eq!(l4["duration_samples"], json!(1));
+    assert_eq!(l4["cu_samples"], json!(1));
+    assert_eq!(l4["observations"], json!(1));
+    assert_eq!(l4["confidence"], "low");
+}
+
+#[test]
+fn cu_samples_count_only_cards_with_an_observed_estimate() {
+    let h = plan_harness();
+    let digest = "cd".repeat(32);
+    for index in 0..3 {
+        let id = format!("t4-{index}");
+        let mut card = seeded_card(&id, &digest, "T4", 3_600.0, "succeeded");
+        card["estimated_cu"] = if index == 0 { json!(0.8) } else { Value::Null };
+        seed_card(&h.engine.store, &id, card, 1_800_100_000.0 + index as f64);
+    }
+    let result = plan(&h, json!({"script_digest": digest, "accelerator_candidates": ["T4"]}));
+    let t4 = &result["candidates"][0];
+    assert_eq!(t4["duration_samples"], json!(3));
+    assert_eq!(t4["cu_samples"], json!(1));
+    assert_eq!(t4["expected_cu"], json!(0.8));
+    assert_eq!(t4["confidence"], "low");
+}

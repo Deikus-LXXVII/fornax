@@ -411,6 +411,9 @@ impl Engine {
                 Transition::SessionLost => "session_lost",
             };
             eprintln!("fornax job {} session={} transition={label}", job.job_id, job.session_name);
+            if let Some(gpu) = vm_probe.and_then(|vm| vm.gpus.first()) {
+                self.store.record_job_sample(&job.job_id, now, gpu.util_pct, gpu.vram_used_mb)?;
+            }
         }
         match transition {
             Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
@@ -489,8 +492,20 @@ impl Engine {
         Ok(usize::from(delivered))
     }
 
+    fn snapshot_usage_after(&self, finished_at: f64, now: f64) {
+        let latest_ts = self.store.latest_usage().ok().flatten().and_then(|usage| usage["ts"].as_f64());
+        if latest_ts.is_some_and(|ts| ts >= finished_at) {
+            return;
+        }
+        let usage = self.colab.usage();
+        if usage.ok {
+            let _ = self.store.record_usage(&usage, now.max(finished_at));
+        }
+    }
+
     fn archive_job(&self, job: &Job, event: &str, now: f64) {
         let end = job.finished_at.unwrap_or(now);
+        self.snapshot_usage_after(end, now);
         let record = json!({
             "ts": iso_utc(now),
             "event": event,

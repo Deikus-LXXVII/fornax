@@ -1,3 +1,4 @@
+use crate::colab::rate_key;
 use crate::errors::{CapabilityValidationError, ValidationResult};
 use crate::preflight::PRECISIONS;
 use crate::store::{Job, Store};
@@ -381,6 +382,7 @@ fn put_present(card: &mut Map<String, Value>, key: &str, value: Option<&Value>) 
 }
 
 pub struct CardInput<'a> {
+    pub job_id: &'a str,
     pub context: &'a Value,
     pub preflight: Option<&'a Value>,
     pub telemetry: &'a JobTelemetry,
@@ -394,6 +396,7 @@ pub struct CardInput<'a> {
 pub fn build_card(input: &CardInput<'_>) -> Value {
     let context = input.context;
     let mut card = Map::new();
+    card.insert("job_id".into(), json!(input.job_id));
     for key in ["experiment_id", "parent_experiment_id", "project_id", "thread_id", "script_digest", "dataset_digest"] {
         put_present(&mut card, key, context.get(key));
     }
@@ -434,17 +437,18 @@ pub fn finished_card(store: &Store, job: &Job, event: &str, fallback_accelerator
     }
     let start = job.created_at;
     let end = job.finished_at.unwrap_or(now).max(start);
-    let accelerator = context["accelerator"].as_str().unwrap_or("").to_uppercase();
+    let rate_tier = rate_key(context["accelerator"].as_str().unwrap_or(""));
     let rate = store
         .latest_usage()
         .ok()
         .flatten()
-        .and_then(|usage| usage["rates_cu_per_hour"].get(&accelerator).and_then(Value::as_f64));
+        .and_then(|usage| usage["rates_cu_per_hour"].get(&rate_tier).and_then(Value::as_f64));
     let others = store.overlapping_job_windows(&job.session_name, &job.job_id, start, end, now).unwrap_or_default();
-    let balance_delta = store.balance_delta_between(start, end, BALANCE_BRACKET_TOLERANCE_SEC).ok().flatten();
+    let balance_delta = store.balance_delta_between(&job.job_id, start, end, BALANCE_BRACKET_TOLERANCE_SEC).ok().flatten();
     let cu = estimate_cu(rate, start, end, &others, balance_delta);
     let steps = job.total_steps.or(job.step);
     Some(build_card(&CardInput {
+        job_id: &job.job_id,
         context: &context,
         preflight: stored.preflight.as_ref(),
         telemetry: &stored.telemetry,

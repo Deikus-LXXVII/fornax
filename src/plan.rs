@@ -1,3 +1,4 @@
+use crate::colab::rate_key;
 use crate::efficiency::GPU_TIERS;
 use crate::errors::{CapabilityValidationError, ToolResult, ValidationResult};
 use crate::experiment_card::{normalize_digest, script_file_digest};
@@ -147,10 +148,10 @@ fn card_tier(card: &Value) -> String {
     normalize_tier(card_text(card, "accelerator"))
 }
 
-fn confidence_for(observations: usize, digest_matched: bool) -> &'static str {
-    let level = if observations >= MIN_OBSERVATIONS_FOR_HIGH {
+fn confidence_for(samples: usize, digest_matched: bool) -> &'static str {
+    let level = if samples >= MIN_OBSERVATIONS_FOR_HIGH {
         2
-    } else if observations >= MIN_OBSERVATIONS_FOR_MEDIUM {
+    } else if samples >= MIN_OBSERVATIONS_FOR_MEDIUM {
         1
     } else {
         0
@@ -159,36 +160,53 @@ fn confidence_for(observations: usize, digest_matched: bool) -> &'static str {
     ["low", "medium", "high"][capped]
 }
 
+fn card_identity(card: &Value) -> &str {
+    let job_id = card_text(card, "job_id");
+    if job_id.is_empty() {
+        card_text(card, "experiment_id")
+    } else {
+        job_id
+    }
+}
+
+struct SimilarCard {
+    card: Value,
+    by_digest: bool,
+}
+
 struct SimilarRuns {
-    cards: Vec<Value>,
+    cards: Vec<SimilarCard>,
     basis: &'static str,
-    digest_matched: bool,
 }
 
 fn select_similar(cards: &[Value], request: &PlanRequest) -> SimilarRuns {
-    let by_digest: Vec<Value> = match &request.script_digest {
-        Some(digest) => cards.iter().filter(|card| card_text(card, "script_digest") == digest).cloned().collect(),
+    let mut selected: Vec<SimilarCard> = match &request.script_digest {
+        Some(digest) => cards
+            .iter()
+            .filter(|card| card_text(card, "script_digest") == digest)
+            .map(|card| SimilarCard { card: card.clone(), by_digest: true })
+            .collect(),
         None => Vec::new(),
     };
-    let digest_count = by_digest.len();
-    if digest_count >= MIN_OBSERVATIONS_FOR_MEDIUM || request.project_id.is_none() {
-        let basis = if digest_count == 0 { "none" } else { "script_digest" };
-        return SimilarRuns { cards: by_digest, basis, digest_matched: digest_count > 0 };
-    }
-    let project = request.project_id.as_deref().unwrap_or("");
-    let mut combined = by_digest;
-    for card in cards {
-        let already = combined.iter().any(|picked| card_text(picked, "experiment_id") == card_text(card, "experiment_id"));
-        if !already && card_text(card, "project_id") == project {
-            combined.push(card.clone());
+    let digest_count = selected.len();
+    let succeeded_by_digest = selected.iter().filter(|picked| card_text(&picked.card, "outcome") == "succeeded").count();
+    let mut project_count = 0;
+    if let Some(project) = request.project_id.as_deref().filter(|_| succeeded_by_digest < MIN_OBSERVATIONS_FOR_MEDIUM) {
+        for card in cards {
+            let already = selected.iter().any(|picked| card_identity(&picked.card) == card_identity(card));
+            if !already && card_text(card, "project_id") == project {
+                selected.push(SimilarCard { card: card.clone(), by_digest: false });
+                project_count += 1;
+            }
         }
     }
-    let basis = match (digest_count, combined.len()) {
+    let basis = match (digest_count, project_count) {
         (0, 0) => "none",
         (0, _) => "project",
+        (_, 0) => "script_digest",
         _ => "script_digest+project",
     };
-    SimilarRuns { cards: combined, basis, digest_matched: digest_count > 0 && basis == "script_digest" }
+    SimilarRuns { cards: selected, basis }
 }
 
 struct CandidateFacts {
@@ -198,7 +216,7 @@ struct CandidateFacts {
     hourly_rate: Option<f64>,
     success_ratio: f64,
     high_mem_majority: bool,
-    observations: usize,
+    duration_samples: usize,
     confidence: &'static str,
     duration_sec: Option<f64>,
 }
@@ -212,41 +230,46 @@ fn evaluate_candidate(
     capacity: &Value,
     warnings: &mut Vec<String>,
 ) -> CandidateFacts {
-    let on_tier: Vec<&Value> = similar.cards.iter().filter(|card| card_tier(card) == tier).collect();
-    let succeeded: Vec<&Value> = on_tier.iter().copied().filter(|card| card_text(card, "outcome") == "succeeded").collect();
-    let observations = succeeded.len();
+    let on_tier: Vec<&SimilarCard> = similar.cards.iter().filter(|picked| card_tier(&picked.card) == tier).collect();
+    let succeeded: Vec<&SimilarCard> =
+        on_tier.iter().copied().filter(|picked| card_text(&picked.card, "outcome") == "succeeded").collect();
 
-    let scaled_per_step: Vec<f64> = succeeded
+    let positive_duration = |picked: &SimilarCard| {
+        picked.card.get("duration_sec").and_then(Value::as_f64).filter(|duration| *duration > 0.0)
+    };
+    let per_step_samples: Vec<(f64, bool)> = succeeded
         .iter()
-        .filter_map(|card| {
-            let steps = card.get("steps").and_then(Value::as_f64).filter(|steps| *steps > 0.0)?;
-            let duration = card.get("duration_sec").and_then(Value::as_f64).filter(|duration| *duration > 0.0)?;
-            Some(duration / steps)
+        .filter_map(|picked| {
+            let steps = picked.card.get("steps").and_then(Value::as_f64).filter(|steps| *steps > 0.0)?;
+            Some((positive_duration(picked)? / steps, picked.by_digest))
         })
         .collect();
-    let mut durations: Vec<f64> = succeeded
-        .iter()
-        .filter_map(|card| card.get("duration_sec").and_then(Value::as_f64).filter(|duration| *duration > 0.0))
-        .collect();
-    let duration_range = (durations.len() >= 2).then(|| {
+    let plain_samples: Vec<(f64, bool)> =
+        succeeded.iter().filter_map(|picked| Some((positive_duration(picked)?, picked.by_digest))).collect();
+    let steps_scale = request.steps.filter(|_| !per_step_samples.is_empty()).map(|steps| steps as f64);
+    let duration_pool: Vec<(f64, bool)> = match steps_scale {
+        Some(steps) => per_step_samples.iter().map(|(per_step, by_digest)| (per_step * steps, *by_digest)).collect(),
+        None => plain_samples,
+    };
+    let mut durations: Vec<f64> = duration_pool.iter().map(|(duration, _)| *duration).collect();
+    let duration_samples = durations.len();
+    let duration_range = (duration_samples >= 2).then(|| {
         let lowest = durations.iter().copied().fold(f64::INFINITY, f64::min);
         let highest = durations.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         json!([lowest.round(), highest.round()])
     });
-    let scaled = request.steps.is_some() && !scaled_per_step.is_empty();
-    let duration_sec = match (request.steps, scaled) {
-        (Some(steps), true) => median(&mut scaled_per_step.clone()).map(|per_step| (per_step * steps as f64).round()),
-        _ => median(&mut durations).map(f64::round),
-    };
+    let duration_sec = median(&mut durations).map(f64::round);
 
-    let hourly_rate = rates.get(tier).and_then(Value::as_f64);
-    let expected_cu = match (duration_sec, hourly_rate) {
-        (Some(duration), Some(rate)) => Some(round_to(rate * duration / 3600.0, 2)),
+    let hourly_rate = rates.get(rate_key(tier)).and_then(Value::as_f64);
+    let scaled = steps_scale.is_some();
+    let (expected_cu, cu_samples) = match (duration_sec, hourly_rate) {
+        (Some(duration), Some(rate)) => (Some(round_to(rate * duration / 3600.0, 2)), duration_samples),
         (Some(_), None) if !scaled => {
-            let mut observed: Vec<f64> = succeeded.iter().filter_map(|card| card.get("estimated_cu").and_then(Value::as_f64)).collect();
-            median(&mut observed).map(|value| round_to(value, 2))
+            let mut observed: Vec<f64> =
+                succeeded.iter().filter_map(|picked| picked.card.get("estimated_cu").and_then(Value::as_f64)).collect();
+            (median(&mut observed).map(|value| round_to(value, 2)), observed.len())
         }
-        _ => None,
+        _ => (None, 0),
     };
 
     let tier_vram = tier_hardware(tier).0;
@@ -256,14 +279,14 @@ fn evaluate_candidate(
         (None, _) => true,
     };
 
-    let failed_like = |outcome: &str| on_tier.iter().filter(|card| card_text(card, "outcome") == outcome).count();
+    let failed_like = |outcome: &str| on_tier.iter().filter(|picked| card_text(&picked.card, "outcome") == outcome).count();
     for (outcome, label) in [("session_lost", "ended with session_lost"), ("failed", "failed")] {
         let count = failed_like(outcome);
         if count > 0 {
             warnings.push(format!("{count} similar run(s) on {tier} {label}; that tier may be unreliable for this script."));
         }
     }
-    if on_tier.iter().any(|card| card.pointer("/diagnosis/kind").and_then(Value::as_str) == Some("cuda_oom")) {
+    if on_tier.iter().any(|picked| picked.card.pointer("/diagnosis/kind").and_then(Value::as_str) == Some("cuda_oom")) {
         warnings.push(format!("A similar run on {tier} hit cuda_oom; lower the batch size or choose a larger tier."));
     }
 
@@ -283,15 +306,19 @@ fn evaluate_candidate(
     }
     let success_ratio = tier_capacity.as_ref().and_then(|entry| entry["success_ratio"].as_f64()).unwrap_or(0.0);
 
-    let high_mem_votes = succeeded.iter().filter(|card| card.get("high_mem").and_then(Value::as_bool) == Some(true)).count();
-    let confidence = confidence_for(observations, similar.digest_matched);
+    let high_mem_votes = succeeded.iter().filter(|picked| picked.card.get("high_mem").and_then(Value::as_bool) == Some(true)).count();
+    let digest_matched = duration_pool.iter().all(|(_, by_digest)| *by_digest);
+    let estimate_samples = if expected_cu.is_some() { duration_samples.min(cu_samples) } else { 0 };
+    let confidence = confidence_for(estimate_samples, digest_matched);
 
     let mut entry = json!({
         "accelerator": tier,
         "expected_duration_sec": duration_sec,
         "expected_cu": expected_cu,
         "fits_vram": fits_vram,
-        "observations": observations,
+        "observations": duration_samples,
+        "duration_samples": duration_samples,
+        "cu_samples": cu_samples,
         "confidence": confidence,
         "hourly_rate_cu": hourly_rate,
         "capacity": tier_capacity,
@@ -305,8 +332,8 @@ fn evaluate_candidate(
         has_estimate: duration_sec.is_some() && expected_cu.is_some(),
         hourly_rate,
         success_ratio,
-        high_mem_majority: observations > 0 && high_mem_votes * 2 > observations,
-        observations,
+        high_mem_majority: !succeeded.is_empty() && high_mem_votes * 2 > succeeded.len(),
+        duration_samples,
         confidence,
         duration_sec,
     }
@@ -332,7 +359,7 @@ fn pick_recommendation(facts: &[CandidateFacts]) -> Option<(usize, String)> {
             "Cheapest fitting tier by past runs: about {} CU over about {} s from {} similar run(s), {} confidence.",
             chosen.expected_cu.unwrap_or_default(),
             chosen.duration_sec.unwrap_or_default(),
-            chosen.observations,
+            chosen.duration_samples,
             chosen.confidence
         );
         return Some((index, reason));
@@ -373,13 +400,13 @@ pub fn plan_job(store: &Store, request: &PlanRequest, now: f64) -> ToolResult<Va
     let observed_peak = similar
         .cards
         .iter()
-        .filter_map(|card| card.get("observed_peak_vram_gb").and_then(Value::as_f64))
+        .filter_map(|picked| picked.card.get("observed_peak_vram_gb").and_then(Value::as_f64))
         .fold(None, |peak: Option<f64>, value| Some(peak.map_or(value, |current| current.max(value))));
     let required_vram_gb = request.expected_vram_gb.or(observed_peak);
     if required_vram_gb.is_none() {
         warnings.push("No VRAM requirement given or observed; fits_vram was not checked.".to_string());
     }
-    let finished_similar = similar.cards.iter().filter(|card| card_text(card, "outcome") == "succeeded").count();
+    let finished_similar = similar.cards.iter().filter(|picked| card_text(&picked.card, "outcome") == "succeeded").count();
     if similar.cards.is_empty() {
         warnings.push("No similar past runs found; durations and CU are unknown and confidence is low.".to_string());
     } else if finished_similar < MIN_OBSERVATIONS_FOR_MEDIUM {
@@ -420,7 +447,7 @@ pub fn plan_job(store: &Store, request: &PlanRequest, now: f64) -> ToolResult<Va
     let similar_ids: Vec<Value> = similar
         .cards
         .iter()
-        .filter_map(|card| card.get("experiment_id").cloned())
+        .filter_map(|picked| picked.card.get("experiment_id").cloned())
         .take(SIMILAR_LISTING_LIMIT)
         .collect();
     Ok(json!({

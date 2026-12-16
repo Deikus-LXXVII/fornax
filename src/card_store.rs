@@ -118,22 +118,41 @@ impl Store {
             .collect())
     }
 
-    pub fn balance_delta_between(&self, start: f64, end: f64, tolerance_sec: f64) -> DbResult<Option<f64>> {
+    pub fn balance_delta_between(&self, job_id: &str, start: f64, end: f64, tolerance_sec: f64) -> DbResult<Option<f64>> {
         let conn = self.conn();
-        let before: Option<f64> = conn
+        let before: Option<(f64, f64)> = conn
             .query_row(
-                "select balance_cu from usage_snapshots where ts <= ? and ts >= ? and balance_cu is not null order by ts desc limit 1",
+                "select ts, balance_cu from usage_snapshots where ts <= ? and ts >= ? and balance_cu is not null order by ts desc limit 1",
                 params![start, start - tolerance_sec],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let after: Option<f64> = conn
+        let after: Option<(f64, f64)> = conn
             .query_row(
-                "select balance_cu from usage_snapshots where ts >= ? and ts <= ? and balance_cu is not null order by ts asc limit 1",
+                "select ts, balance_cu from usage_snapshots where ts >= ? and ts <= ? and balance_cu is not null order by ts asc limit 1",
                 params![end, end + tolerance_sec],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        Ok(before.zip(after).map(|(before, after)| (before - after).max(0.0)))
+        let (Some((before_ts, before_balance)), Some((after_ts, after_balance))) = (before, after) else {
+            return Ok(None);
+        };
+        if after_balance > before_balance {
+            return Ok(None);
+        }
+        let other_jobs: i64 = conn.query_row(
+            "select count(*) from jobs where job_id != ? and created_at < ? and coalesce(finished_at, 1e18) > ?",
+            params![job_id, after_ts, before_ts],
+            |row| row.get(0),
+        )?;
+        let crowded_snapshots: i64 = conn.query_row(
+            "select count(*) from usage_snapshots where ts >= ? and ts <= ? and active_assignments > 1",
+            params![before_ts, after_ts],
+            |row| row.get(0),
+        )?;
+        if other_jobs > 0 || crowded_snapshots > 0 {
+            return Ok(None);
+        }
+        Ok(Some(before_balance - after_balance))
     }
 }
