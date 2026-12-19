@@ -18,12 +18,11 @@ fn notes(h: &Harness) -> Vec<String> {
     capacity_notes(h).into_iter().map(|(_, _, note)| note).collect()
 }
 
-fn timeout_leaving(h: &Harness, appeared: Vec<LiveSession>) {
+fn timeout_leaving(h: &Harness, own: Option<LiveSession>, others: Vec<LiveSession>) {
     h.colab.with(|state| {
         state.create_seq.push_back(create_timeout());
-        for session in appeared {
-            state.appear_on_create.push_back(session);
-        }
+        state.own_on_create = own;
+        state.appear_on_create.extend(others);
     });
 }
 
@@ -56,65 +55,103 @@ fn colab_sessions_output_keeps_each_orphan_with_its_endpoint() {
 }
 
 #[test]
-fn a_timed_out_create_releases_the_orphan_it_left_and_records_the_timeout() {
+fn the_hardware_column_decides_the_accelerator_even_when_the_endpoint_names_another_tier() {
+    let sessions = parse_sessions_output(
+        "[?] m-s-g4-xyz | Hardware: L4 | Shape: Standard | Variant: GPU\n\
+         [?] gpu-b200-s-1 | Hardware: B200 | Shape: Standard | Variant: GPU\n\
+         [?] cpu-s-1 | Hardware: NONE | Shape: Standard | Variant: DEFAULT\n\
+         [?] tpu-s-1 | Hardware: V6E1 | Shape: Standard | Variant: TPU",
+    );
+    let accelerators: Vec<&str> = sessions.iter().map(|session| session.accelerator.as_str()).collect();
+    assert_eq!(accelerators, vec!["L4", "B200", "CPU", "v6e1"]);
+}
+
+#[test]
+fn a_timed_out_create_releases_the_assignment_its_own_request_made() {
     let h = harness(vec![]);
-    h.colab.with(|state| {
-        state.create_seq.push_back(create_timeout());
-        state.appear_on_create.push_back(orphan("gpu-l4-new", "L4"));
-    });
+    timeout_leaving(&h, Some(orphan("gpu-l4-ours", "L4")), vec![]);
 
     queue_one_attempt(&h, "miuv6l4", &["L4"]);
 
-    assert_eq!(h.colab.with(|state| state.unassigned.clone()), vec!["gpu-l4-new".to_string()]);
+    assert_eq!(h.colab.with(|state| state.released.clone()), vec!["gpu-l4-ours".to_string()]);
     assert!(h.colab.with(|state| state.sessions.is_empty()), "the orphan no longer bills");
     assert_eq!(
         capacity_notes(&h),
-        vec![("L4".to_string(), 0, "create_timed_out; orphan_released:gpu-l4-new".to_string())]
+        vec![("L4".to_string(), 0, "create_timed_out; orphan_released:gpu-l4-ours".to_string())]
     );
 }
 
 #[test]
-fn orphans_that_existed_before_the_request_or_run_another_accelerator_are_left_alone() {
-    let h = harness(vec![orphan("gpu-l4-browser", "L4")]);
-    h.colab.with(|state| {
-        state.create_seq.push_back(create_timeout());
-        state.appear_on_create.push_back(orphan("gpu-t4-other", "T4"));
-    });
+fn unnamed_assignments_made_by_anyone_else_are_never_released() {
+    let h = harness(vec![orphan("gpu-l4-before", "L4")]);
+    timeout_leaving(&h, None, vec![orphan("gpu-l4-browser", "L4"), orphan("gpu-l4-other-wait", "L4")]);
 
     let result = run_sync_wait(&h.engine, "miuv6l4", &["L4".to_string()], false, 0, 10).unwrap();
 
     assert_eq!(result["allocated"], false);
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(h.colab.with(|state| state.sessions.len()), 2);
-    assert_eq!(capacity_notes(&h), vec![("L4".to_string(), 0, "create_timed_out; no_new_orphan".to_string())]);
+    assert!(h.colab.with(|state| state.released.is_empty()));
+    assert_eq!(h.colab.with(|state| state.sessions.len()), 3);
+    assert_eq!(notes(&h), vec!["create_timed_out; no_assignment_for_request".to_string()]);
+}
+
+#[test]
+fn only_the_own_assignment_goes_when_others_appeared_at_the_same_time() {
+    let h = harness(vec![]);
+    timeout_leaving(&h, Some(orphan("gpu-l4-ours", "L4")), vec![orphan("gpu-l4-browser", "L4")]);
+
+    queue_one_attempt(&h, "miuv6l4", &["L4"]);
+
+    assert_eq!(h.colab.with(|state| state.released.clone()), vec!["gpu-l4-ours".to_string()]);
+    let left: Vec<String> = h.colab.with(|state| state.sessions.iter().map(|session| session.endpoint.clone()).collect());
+    assert_eq!(left, vec!["gpu-l4-browser".to_string()]);
 }
 
 #[test]
 fn a_failed_release_is_recorded_so_the_orphan_is_not_silent() {
     let h = harness(vec![]);
-    h.colab.with(|state| {
-        state.create_seq.push_back(create_timeout());
-        state.appear_on_create.push_back(orphan("gpu-l4-stuck", "L4"));
-        state.unassign_fails = true;
-    });
+    timeout_leaving(&h, Some(orphan("gpu-l4-stuck", "L4")), vec![]);
+    h.colab.with(|state| state.release_fails = true);
 
     queue_one_attempt(&h, "miuv6l4", &["L4"]);
 
-    assert_eq!(notes(&h), vec!["create_timed_out; orphan_release_failed:gpu-l4-stuck unassign failed".to_string()]);
+    assert_eq!(notes(&h), vec!["create_timed_out; orphan_release_failed: unassign failed".to_string()]);
+}
+
+#[test]
+fn a_request_without_a_notebook_hash_releases_nothing() {
+    let h = harness(vec![]);
+    timeout_leaving(&h, None, vec![orphan("gpu-l4-unknown", "L4")]);
+    h.colab.with(|state| state.hashless_creates = true);
+
+    queue_one_attempt(&h, "miuv6l4", &["L4"]);
+
+    assert!(h.colab.with(|state| state.released.is_empty()));
+    assert_eq!(
+        notes(&h),
+        vec!["create_timed_out; orphan_release_failed: the request carried no notebook hash".to_string()]
+    );
 }
 
 #[test]
 fn a_session_named_after_a_timeout_is_adopted_without_releasing_anything() {
     let h = harness(vec![]);
-    h.colab.with(|state| {
-        state.create_seq.push_back(create_timeout());
-        state.appear_on_create.push_back(live("miuv6l4", "L4"));
-    });
+    timeout_leaving(&h, Some(LiveSession { endpoint: "gpu-l4-ours".to_string(), ..live("miuv6l4", "L4") }), vec![]);
 
     queue_one_attempt(&h, "miuv6l4", &["L4"]);
 
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
+    assert!(h.colab.with(|state| state.released.is_empty()));
     assert_eq!(notes(&h), vec!["allocated_after_timeout".to_string()]);
+}
+
+#[test]
+fn an_own_assignment_that_got_its_local_name_is_kept() {
+    let h = harness(vec![]);
+    timeout_leaving(&h, Some(LiveSession { endpoint: "gpu-l4-ours".to_string(), ..live("renamed", "L4") }), vec![]);
+
+    queue_one_attempt(&h, "miuv6l4", &["L4"]);
+
+    assert!(h.colab.with(|state| state.released.is_empty()));
+    assert_eq!(notes(&h), vec!["create_timed_out; assignment_named:gpu-l4-ours as renamed".to_string()]);
 }
 
 #[test]
@@ -138,98 +175,9 @@ fn polling_never_probes_orphans_and_stores_each_one_under_its_endpoint() {
 }
 
 #[test]
-fn the_hardware_column_decides_the_accelerator_even_when_the_endpoint_names_another_tier() {
-    let sessions = parse_sessions_output(
-        "[?] m-s-g4-xyz | Hardware: L4 | Shape: Standard | Variant: GPU\n\
-         [?] gpu-b200-s-1 | Hardware: B200 | Shape: Standard | Variant: GPU\n\
-         [?] cpu-s-1 | Hardware: NONE | Shape: Standard | Variant: DEFAULT\n\
-         [?] tpu-s-1 | Hardware: V6E1 | Shape: Standard | Variant: TPU",
-    );
-    let accelerators: Vec<&str> = sessions.iter().map(|session| session.accelerator.as_str()).collect();
-    assert_eq!(accelerators, vec!["L4", "B200", "CPU", "v6e1"]);
-}
-
-#[test]
-fn a_named_session_that_loses_its_local_name_during_the_request_is_not_released() {
-    let named = LiveSession { endpoint: "gpu-l4-old".to_string(), ..live("train", "L4") };
-    let h = harness(vec![named]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-old", "L4")]);
-
-    run_sync_wait(&h.engine, "newjob", &["L4".to_string()], false, 0, 10).unwrap();
-
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(notes(&h), vec!["create_timed_out; no_new_orphan".to_string()]);
-}
-
-#[test]
-fn an_orphan_is_kept_while_another_request_for_the_same_accelerator_is_in_flight() {
-    let h = harness(vec![]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-maybe-theirs", "L4")]);
-    h.engine.store.begin_create_lease("L4", "other-wait", fornax::util::now_ts(), 600.0).unwrap();
-
-    queue_one_attempt(&h, "miuv6l4", &["L4"]);
-
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(
-        notes(&h),
-        vec!["create_timed_out; orphan_kept:gpu-l4-maybe-theirs another L4 request is in flight".to_string()]
-    );
-}
-
-#[test]
-fn leases_end_with_the_request_so_a_later_timeout_can_release_its_orphan() {
-    let h = harness(vec![]);
-    queue_one_attempt(&h, "first", &["L4"]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-late", "L4")]);
-    queue_one_attempt(&h, "second", &["L4"]);
-    assert_eq!(h.colab.with(|state| state.unassigned.clone()), vec!["gpu-l4-late".to_string()]);
-}
-
-#[test]
 fn polling_probes_named_sessions_but_not_orphans_next_to_them() {
     let h = harness(vec![live("train", "L4"), orphan("gpu-t4-b", "T4")]);
     h.colab.set_probe("train", gpu_probe(50.0, 1000.0, 24000.0, 10.0, serde_json::json!({})));
     h.engine.poll_at(1_800_000_000.0).unwrap();
     assert_eq!(h.colab.with(|state| state.exec_calls), 1);
-}
-
-#[test]
-fn two_new_orphans_are_ambiguous_and_neither_is_released() {
-    let h = harness(vec![]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-one", "L4"), orphan("gpu-l4-two", "L4")]);
-
-    queue_one_attempt(&h, "miuv6l4", &["L4"]);
-
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(notes(&h), vec!["create_timed_out; orphan_ambiguous: 2 new unnamed L4 assignments, none released".to_string()]);
-}
-
-#[test]
-fn nothing_is_released_when_the_list_before_the_request_failed() {
-    let h = harness(vec![]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-new", "L4")]);
-    h.colab.with(|state| state.failing_list_calls = vec![2]);
-
-    queue_one_attempt(&h, "miuv6l4", &["L4"]);
-
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(
-        notes(&h),
-        vec!["create_timed_out; orphan_check_skipped: session list before the request failed".to_string()]
-    );
-}
-
-#[test]
-fn nothing_is_released_when_the_list_after_the_request_failed() {
-    let h = harness(vec![]);
-    timeout_leaving(&h, vec![orphan("gpu-l4-new", "L4")]);
-    h.colab.with(|state| state.failing_list_calls = vec![3]);
-
-    queue_one_attempt(&h, "miuv6l4", &["L4"]);
-
-    assert!(h.colab.with(|state| state.unassigned.is_empty()));
-    assert_eq!(
-        notes(&h),
-        vec!["create_timed_out; orphan_check_skipped: session list after the request failed".to_string()]
-    );
 }

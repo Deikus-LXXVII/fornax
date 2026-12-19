@@ -1,10 +1,9 @@
 use crate::capabilities::{validate_runtime_request, validate_session_name};
-use crate::colab::{Colab, LiveSession, SessionList, CREATE_TIMEOUT_SEC};
+use crate::colab::Colab;
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::store::{CapacityEvent, Store};
 use crate::util::{now_ts, random_unit, truncate_chars};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub struct AttemptContext<'a> {
@@ -22,19 +21,6 @@ impl AttemptContext<'_> {
     }
 }
 
-const CREATE_LEASE_TTL_SEC: f64 = CREATE_TIMEOUT_SEC as f64 + 120.0;
-
-struct CreateLease<'a> {
-    store: &'a Store,
-    id: i64,
-}
-
-impl Drop for CreateLease<'_> {
-    fn drop(&mut self) {
-        let _ = self.store.end_create_lease(self.id);
-    }
-}
-
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
@@ -46,12 +32,6 @@ pub fn attempt_tier(
     attempts: &mut Vec<Value>,
 ) -> ToolResult<Option<Value>> {
     let tier_started = Instant::now();
-    let before = context.colab.list_sessions();
-    let endpoints_before = before.ok.then(|| before.active_endpoints());
-    let lease = CreateLease {
-        store: context.store,
-        id: context.store.begin_create_lease(tier, context.session, now_ts(), CREATE_LEASE_TTL_SEC)?,
-    };
     let outcome = context.colab.create_session(context.session, tier, context.high_mem)?;
     let elapsed = context.elapsed();
 
@@ -79,14 +59,10 @@ pub fn attempt_tier(
                     "attempts": attempts,
                 })));
             }
-            let orphan_note = settle_orphan_after_timeout(context, tier, lease.id, endpoints_before.as_ref(), &check)?;
-            timeout_note = format!("create_timed_out; {orphan_note}");
-        } else {
-            timeout_note = String::from("create_timed_out; orphan_check_skipped: session list after the request failed");
         }
+        timeout_note = format!("create_timed_out; {}", context.colab.release_own_assignment(&outcome).note());
         eprintln!("fornax create timed out session={} tier={tier}; {timeout_note}", context.session);
     }
-    drop(lease);
 
     if outcome.ok || outcome.capacity_limited || outcome.timed_out {
         let note = if outcome.ok {
@@ -159,49 +135,6 @@ pub fn attempt_tier(
         return Ok(Some(failure(json!({"error": outcome.output}))));
     }
     Ok(None)
-}
-
-fn settle_orphan_after_timeout(
-    context: &AttemptContext<'_>,
-    tier: &str,
-    lease_id: i64,
-    endpoints_before: Option<&HashSet<String>>,
-    listed: &SessionList,
-) -> ToolResult<String> {
-    let Some(before) = endpoints_before else {
-        return Ok(String::from("orphan_check_skipped: session list before the request failed"));
-    };
-    let candidates: Vec<&LiveSession> = listed
-        .sessions
-        .iter()
-        .filter(|session| {
-            session.is_active()
-                && session.is_orphan()
-                && !session.endpoint.is_empty()
-                && !before.contains(&session.endpoint)
-                && same_accelerator(&session.accelerator, tier)
-        })
-        .collect();
-    let [orphan] = candidates.as_slice() else {
-        return Ok(if candidates.is_empty() {
-            String::from("no_new_orphan")
-        } else {
-            format!("orphan_ambiguous: {} new unnamed {tier} assignments, none released", candidates.len())
-        });
-    };
-    if context.store.other_create_in_flight(lease_id, tier, now_ts())? {
-        return Ok(format!("orphan_kept:{} another {tier} request is in flight", orphan.endpoint));
-    }
-    let released = context.colab.unassign_endpoint(&orphan.endpoint)?;
-    Ok(if released.ok {
-        format!("orphan_released:{}", orphan.endpoint)
-    } else {
-        format!(
-            "orphan_release_failed:{} {}",
-            orphan.endpoint,
-            truncate_chars(&released.output.replace('\n', " | "), 160)
-        )
-    })
 }
 
 fn same_accelerator(left: &str, right: &str) -> bool {

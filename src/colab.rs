@@ -2,9 +2,9 @@ use crate::capabilities::{
     probe_cli_capabilities, validate_existing_session_arg, validate_runtime_request,
     validate_session_name, CliCapabilities,
 };
-use crate::errors::{CapabilityValidationError, ValidationResult};
+use crate::errors::ValidationResult;
 use crate::scrub::scrub_colab_output;
-use crate::util::{run_process, truncate_chars, which};
+use crate::util::{random_hex, run_process, truncate_chars, which};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -159,9 +159,89 @@ pub fn parse_usage_output(text: &str) -> UsageInfo {
 
 pub const ORPHAN_SESSION_NAME: &str = "?";
 pub const CREATE_TIMEOUT_SEC: u64 = 300;
-const UNASSIGN_TIMEOUT_SEC: u64 = 60;
-const UNASSIGN_SCRIPT: &str =
-    "import sys\nfrom colab_cli.common import state\nstate.client.unassign(sys.argv[1])\nprint('[colab] Assignment released.')\n";
+const RELEASE_TIMEOUT_SEC: u64 = 120;
+const RELEASED_MARKER: &str = "fornax-released ";
+const NONE_MARKER: &str = "fornax-no-assignment";
+const NAMED_MARKER: &str = "fornax-named ";
+const PINNED_NEW_SCRIPT: &str = r#"import sys, uuid
+import colab_cli.commands.session as session_command
+pinned = uuid.UUID(sys.argv[1])
+class PinnedUuid:
+    def __getattr__(self, name):
+        return getattr(uuid, name)
+    def uuid4(self):
+        return pinned
+session_command.uuid = PinnedUuid()
+from colab_cli.cli import main
+sys.argv = ["colab"] + sys.argv[2:]
+sys.exit(main())
+"#;
+const RELEASE_OWN_SCRIPT: &str = r#"import sys, time, uuid
+from colab_cli.common import state
+from colab_cli.client import Assignment
+from colab_cli.commands.session import resolve_runtime_options
+notebook_hash = uuid.UUID(sys.argv[1])
+flag, value, high_mem = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+gpu = value if flag == "--gpu" else None
+tpu = value if flag == "--tpu" else None
+variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
+for attempt in range(4):
+    if attempt:
+        time.sleep(15)
+    found = state.client._get_assignment(notebook_hash, variant, accelerator, shape)
+    if isinstance(found, Assignment):
+        named = [s.name for s in state.store.list().values() if s.endpoint == found.endpoint]
+        if named:
+            print("fornax-named " + found.endpoint + " " + named[0])
+            sys.exit(0)
+        state.client.unassign(found.endpoint)
+        print("fornax-released " + found.endpoint)
+        sys.exit(0)
+print("fornax-no-assignment")
+"#;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReleaseOutcome {
+    Released { endpoint: String },
+    NoAssignment,
+    Named { endpoint: String, session: String },
+    Failed { output: String },
+}
+
+impl ReleaseOutcome {
+    pub fn note(&self) -> String {
+        match self {
+            ReleaseOutcome::Released { endpoint } => format!("orphan_released:{endpoint}"),
+            ReleaseOutcome::NoAssignment => String::from("no_assignment_for_request"),
+            ReleaseOutcome::Named { endpoint, session } => format!("assignment_named:{endpoint} as {session}"),
+            ReleaseOutcome::Failed { output } => {
+                format!("orphan_release_failed: {}", truncate_chars(&output.replace('\n', " | "), 160))
+            }
+        }
+    }
+}
+
+fn parse_release_output(result: &CommandResult) -> ReleaseOutcome {
+    let lines = result.stdout.lines().map(str::trim);
+    for line in lines {
+        if let Some(endpoint) = line.strip_prefix(RELEASED_MARKER) {
+            return ReleaseOutcome::Released { endpoint: endpoint.to_string() };
+        }
+        if line == NONE_MARKER {
+            return ReleaseOutcome::NoAssignment;
+        }
+        if let Some(rest) = line.strip_prefix(NAMED_MARKER) {
+            let (endpoint, session) = rest.split_once(' ').unwrap_or((rest, ""));
+            return ReleaseOutcome::Named { endpoint: endpoint.to_string(), session: session.to_string() };
+        }
+    }
+    ReleaseOutcome::Failed { output: result.combined() }
+}
+
+fn notebook_hash() -> String {
+    let hex = random_hex(16);
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveSession {
@@ -197,21 +277,6 @@ fn leading_endpoint(rest: &str) -> String {
     } else {
         String::new()
     }
-}
-
-pub fn validate_endpoint(endpoint: &str) -> ValidationResult<String> {
-    let cleaned = endpoint.trim();
-    if ENDPOINT_RE.is_match(cleaned) {
-        return Ok(cleaned.to_string());
-    }
-    Err(CapabilityValidationError::new(
-        "invalid_endpoint",
-        format!("'{cleaned}' is not a Colab assignment endpoint"),
-        "endpoint",
-        json!(cleaned),
-        json!("letters, digits, '.', '_' or '-', starting with a letter or digit"),
-        "Pass the endpoint shown after '[?]' in 'colab sessions'.",
-    ))
 }
 
 fn detect_status(rest: &str) -> String {
@@ -322,13 +387,6 @@ impl SessionList {
         self.sessions.iter().find(|session| session.name == name && session.is_active())
     }
 
-    pub fn active_endpoints(&self) -> HashSet<String> {
-        self.sessions
-            .iter()
-            .filter(|session| session.is_active() && !session.endpoint.is_empty())
-            .map(|session| session.endpoint.clone())
-            .collect()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -344,6 +402,8 @@ pub struct CreateOutcome {
     pub auth_required: bool,
     pub timed_out: bool,
     pub output: String,
+    pub notebook_hash: Option<String>,
+    pub runtime_args: Vec<String>,
 }
 
 impl CreateOutcome {
@@ -360,6 +420,8 @@ impl CreateOutcome {
             auth_required: false,
             timed_out: false,
             output: "ok".to_string(),
+            notebook_hash: None,
+            runtime_args: Vec::new(),
         }
     }
 }
@@ -384,7 +446,7 @@ pub trait Colab: Send + Sync {
     fn capabilities(&self) -> CliCapabilities;
     fn create_session(&self, name: &str, accelerator: &str, high_mem: bool) -> ValidationResult<CreateOutcome>;
     fn stop_session(&self, name: &str) -> ValidationResult<StopOutcome>;
-    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome>;
+    fn release_own_assignment(&self, outcome: &CreateOutcome) -> ReleaseOutcome;
     fn exec_python(&self, session: &str, code: &str, timeout_sec: u64) -> ValidationResult<CommandResult>;
 }
 
@@ -401,6 +463,15 @@ impl ColabClient {
         run_command(&self.colab_bin, &args, timeout_sec, stdin_text)
     }
 
+    fn run_new(&self, args: Vec<String>) -> (CommandResult, Option<String>) {
+        let Some(python) = python_behind_launcher(&self.colab_bin) else {
+            return (self.run(args, CREATE_TIMEOUT_SEC, None), None);
+        };
+        let hash = notebook_hash();
+        let mut pinned = vec!["-E".to_string(), "-P".to_string(), "-c".to_string(), PINNED_NEW_SCRIPT.to_string(), hash.clone()];
+        pinned.extend(args);
+        (run_command(&python, &pinned, CREATE_TIMEOUT_SEC, None), Some(hash))
+    }
 }
 
 pub fn python_behind_launcher(colab_bin: &str) -> Option<String> {
@@ -476,17 +547,19 @@ impl Colab for ColabClient {
         let canonical = validate_runtime_request(&[accelerator.to_string()], high_mem, Some(&caps))?
             .remove(0);
         let spec = caps.spec_named(&canonical).cloned();
-        let mut args = vec!["new".to_string(), "-s".to_string(), clean_name.clone()];
+        let mut runtime_args = Vec::new();
         if let Some(spec) = &spec {
             if !spec.cli_flag.is_empty() {
-                args.push(spec.cli_flag.clone());
-                args.push(canonical.clone());
+                runtime_args.push(spec.cli_flag.clone());
+                runtime_args.push(canonical.clone());
             }
             if high_mem && spec.supports_high_mem {
-                args.push("--high-mem".to_string());
+                runtime_args.push("--high-mem".to_string());
             }
         }
-        let result = self.run(args, CREATE_TIMEOUT_SEC, None);
+        let mut args = vec!["new".to_string(), "-s".to_string(), clean_name.clone()];
+        args.extend(runtime_args.iter().cloned());
+        let (result, notebook_hash) = self.run_new(args);
         let combined = result.combined();
         let failed = !result.ok();
         let is_quota = failed && QUOTA_ERROR_RE.is_match(&combined);
@@ -506,6 +579,8 @@ impl Colab for ColabClient {
             auth_required: is_auth,
             timed_out: result.returncode == 124,
             output: truncate_chars(&combined, 600),
+            notebook_hash,
+            runtime_args,
         })
     }
 
@@ -519,22 +594,29 @@ impl Colab for ColabClient {
         })
     }
 
-    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome> {
-        let clean_endpoint = validate_endpoint(endpoint)?;
-        let Some(python) = python_behind_launcher(&self.colab_bin) else {
-            return Ok(StopOutcome {
-                ok: false,
-                session: clean_endpoint,
-                output: format!("cannot find the Python interpreter that runs {}", self.colab_bin),
-            });
+    fn release_own_assignment(&self, outcome: &CreateOutcome) -> ReleaseOutcome {
+        let Some(hash) = &outcome.notebook_hash else {
+            return ReleaseOutcome::Failed { output: String::from("the request carried no notebook hash") };
         };
-        let args = ["-E".to_string(), "-P".to_string(), "-c".to_string(), UNASSIGN_SCRIPT.to_string(), clean_endpoint.clone()];
-        let result = run_command(&python, &args, UNASSIGN_TIMEOUT_SEC, None);
-        Ok(StopOutcome {
-            ok: result.ok(),
-            session: clean_endpoint,
-            output: truncate_chars(&result.combined(), 400),
-        })
+        let Some(python) = python_behind_launcher(&self.colab_bin) else {
+            return ReleaseOutcome::Failed {
+                output: format!("cannot find the Python interpreter that runs {}", self.colab_bin),
+            };
+        };
+        let flag = outcome.runtime_args.first().cloned().unwrap_or_default();
+        let value = outcome.runtime_args.get(1).filter(|_| flag.starts_with("--")).cloned().unwrap_or_default();
+        let high_mem = if outcome.runtime_args.iter().any(|arg| arg == "--high-mem") { "1" } else { "0" };
+        let args = [
+            "-E".to_string(),
+            "-P".to_string(),
+            "-c".to_string(),
+            RELEASE_OWN_SCRIPT.to_string(),
+            hash.clone(),
+            flag,
+            value,
+            high_mem.to_string(),
+        ];
+        parse_release_output(&run_command(&python, &args, RELEASE_TIMEOUT_SEC, None))
     }
 
     fn exec_python(&self, session: &str, code: &str, timeout_sec: u64) -> ValidationResult<CommandResult> {
@@ -607,11 +689,34 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_must_be_plain_tokens() {
-        assert_eq!(validate_endpoint(" gpu-l4-s-ut-ass1a0 ").unwrap(), "gpu-l4-s-ut-ass1a0");
-        for bad in ["", "-flag", "../x", "a/b", "a b", "a?b"] {
-            assert_eq!(validate_endpoint(bad).unwrap_err().code, "invalid_endpoint", "{bad}");
-        }
+    fn release_script_output_maps_to_one_outcome() {
+        let result = |stdout: &str, returncode: i32| CommandResult {
+            returncode,
+            stdout: stdout.to_string(),
+            stderr: "Traceback".to_string(),
+        };
+        assert_eq!(
+            parse_release_output(&result("[colab] noise\nfornax-released gpu-l4-x\n", 0)),
+            ReleaseOutcome::Released { endpoint: "gpu-l4-x".to_string() }
+        );
+        assert_eq!(parse_release_output(&result("fornax-no-assignment\n", 0)), ReleaseOutcome::NoAssignment);
+        assert_eq!(
+            parse_release_output(&result("fornax-named gpu-l4-x train\n", 0)),
+            ReleaseOutcome::Named { endpoint: "gpu-l4-x".to_string(), session: "train".to_string() }
+        );
+        assert_eq!(
+            parse_release_output(&result("", 1)),
+            ReleaseOutcome::Failed { output: "Traceback".to_string() }
+        );
+    }
+
+    #[test]
+    fn notebook_hashes_are_fresh_uuids() {
+        let first = notebook_hash();
+        let shape: Vec<usize> = first.split('-').map(str::len).collect();
+        assert_eq!(shape, vec![8, 4, 4, 4, 12]);
+        assert!(first.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+        assert_ne!(first, notebook_hash());
     }
 
     #[test]

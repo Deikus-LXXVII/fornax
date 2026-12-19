@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use fornax::capabilities::{default_cli_capabilities, CliCapabilities};
-use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, SessionList, StopOutcome, UsageInfo};
+use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, ReleaseOutcome, SessionList, StopOutcome, UsageInfo};
 use fornax::config::Config;
 use fornax::engine::Engine;
 use fornax::errors::ValidationResult;
@@ -57,9 +57,11 @@ pub struct FakeState {
     pub launch_scripts: Vec<String>,
     pub exec_hook: Option<ExecHook>,
     pub appear_on_create: VecDeque<LiveSession>,
-    pub unassigned: Vec<String>,
-    pub unassign_fails: bool,
-    pub failing_list_calls: Vec<usize>,
+    pub own_on_create: Option<LiveSession>,
+    pub own_by_hash: HashMap<String, String>,
+    pub hashless_creates: bool,
+    pub released: Vec<String>,
+    pub release_fails: bool,
 }
 
 pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
@@ -159,9 +161,6 @@ impl Colab for FakeColab {
     fn list_sessions(&self) -> SessionList {
         self.with(|state| {
             state.list_calls += 1;
-            if state.failing_list_calls.contains(&state.list_calls) {
-                return SessionList { ok: false, error: Some("network error".to_string()), sessions: Vec::new() };
-            }
             if !state.sessions_ok {
                 return SessionList { ok: false, error: Some("network error".to_string()), sessions: Vec::new() };
             }
@@ -198,6 +197,14 @@ impl Colab for FakeColab {
                     endpoint: String::new(),
                 });
             }
+            if !state.hashless_creates {
+                let hash = format!("hash-{}", state.create_calls.len());
+                if let Some(own) = state.own_on_create.take() {
+                    state.own_by_hash.insert(hash.clone(), own.endpoint.clone());
+                    state.sessions.push(own);
+                }
+                outcome.notebook_hash = Some(hash);
+            }
             let appeared: Vec<LiveSession> = state.appear_on_create.drain(..).collect();
             state.sessions.extend(appeared);
             Ok(outcome)
@@ -215,14 +222,26 @@ impl Colab for FakeColab {
         })
     }
 
-    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome> {
+    fn release_own_assignment(&self, outcome: &CreateOutcome) -> ReleaseOutcome {
         self.with(|state| {
-            state.unassigned.push(endpoint.to_string());
-            if state.unassign_fails {
-                return Ok(StopOutcome { ok: false, session: endpoint.to_string(), output: "unassign failed".to_string() });
+            let Some(hash) = &outcome.notebook_hash else {
+                return ReleaseOutcome::Failed { output: "the request carried no notebook hash".to_string() };
+            };
+            let Some(endpoint) = state.own_by_hash.get(hash).cloned() else {
+                return ReleaseOutcome::NoAssignment;
+            };
+            let Some(session) = state.sessions.iter().find(|session| session.endpoint == endpoint).cloned() else {
+                return ReleaseOutcome::NoAssignment;
+            };
+            if !session.is_orphan() {
+                return ReleaseOutcome::Named { endpoint, session: session.name };
             }
+            if state.release_fails {
+                return ReleaseOutcome::Failed { output: "unassign failed".to_string() };
+            }
+            state.released.push(endpoint.clone());
             state.sessions.retain(|session| session.endpoint != endpoint);
-            Ok(StopOutcome { ok: true, session: endpoint.to_string(), output: "released".to_string() })
+            ReleaseOutcome::Released { endpoint }
         })
     }
 
