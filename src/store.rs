@@ -44,6 +44,14 @@ create table if not exists capacity_events(
 );
 create index if not exists idx_cap_accel_ts on capacity_events(accelerator, ts desc);
 
+create table if not exists create_leases(
+    id integer primary key autoincrement,
+    accelerator text not null,
+    session_name text not null,
+    started_at real not null,
+    expires_at real not null
+);
+
 create table if not exists sessions(
     name text primary key,
     accelerator text,
@@ -747,6 +755,30 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn begin_create_lease(&self, accelerator: &str, session_name: &str, now: f64, ttl_sec: f64) -> DbResult<i64> {
+        let conn = self.conn();
+        conn.execute("delete from create_leases where expires_at <= ?", [now])?;
+        conn.execute(
+            "insert into create_leases(accelerator, session_name, started_at, expires_at) values(?,?,?,?)",
+            params![normalize_accelerator(accelerator), session_name, now, now + ttl_sec],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn end_create_lease(&self, lease_id: i64) -> DbResult<()> {
+        self.conn().execute("delete from create_leases where id = ?", [lease_id])?;
+        Ok(())
+    }
+
+    pub fn other_create_in_flight(&self, lease_id: i64, accelerator: &str, now: f64) -> DbResult<bool> {
+        let count: i64 = self.conn().query_row(
+            "select count(*) from create_leases where id != ? and accelerator = ? and expires_at > ?",
+            params![lease_id, normalize_accelerator(accelerator), now],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     pub fn capacity_summary(&self, hours: i64, now: f64) -> DbResult<Value> {

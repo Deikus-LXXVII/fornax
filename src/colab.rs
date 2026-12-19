@@ -4,7 +4,7 @@ use crate::capabilities::{
 };
 use crate::errors::{CapabilityValidationError, ValidationResult};
 use crate::scrub::scrub_colab_output;
-use crate::util::{run_process, truncate_chars};
+use crate::util::{run_process, truncate_chars, which};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -41,6 +41,7 @@ static TIER_RATE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ENDPOINT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$").expect("endpoint regex"));
+static HARDWARE_RE: LazyLock<Regex> = LazyLock::new(|| ci(r"\bhardware:[ \t]*([A-Za-z0-9_-]+)"));
 static BRACKET_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^\]]+)\]\s*(.*)$").expect("bracket regex"));
 static STATUS_STOPPED_RE: LazyLock<Regex> =
@@ -224,16 +225,24 @@ fn detect_status(rest: &str) -> String {
     .to_string()
 }
 
-fn detect_accelerator(text: &str) -> String {
+fn known_tier(text: &str) -> Option<String> {
     for (tier, pattern) in TIER_WORD_RES.iter() {
         if pattern.is_match(text) {
-            return if tier.starts_with('v') { tier.to_lowercase() } else { tier.to_uppercase() };
+            return Some(if tier.starts_with('v') { tier.to_lowercase() } else { tier.to_uppercase() });
         }
     }
-    if text.to_lowercase().contains("rtx pro 6000") {
-        return "G4".to_string();
+    text.to_lowercase().contains("rtx pro 6000").then(|| "G4".to_string())
+}
+
+fn detect_accelerator(text: &str) -> String {
+    if let Some(captures) = HARDWARE_RE.captures(text) {
+        let hardware = &captures[1];
+        if hardware.eq_ignore_ascii_case("none") {
+            return "CPU".to_string();
+        }
+        return known_tier(hardware).unwrap_or_else(|| hardware.to_uppercase());
     }
-    "CPU".to_string()
+    known_tier(text).unwrap_or_else(|| "CPU".to_string())
 }
 
 pub fn parse_sessions_output(text: &str) -> Vec<LiveSession> {
@@ -313,10 +322,10 @@ impl SessionList {
         self.sessions.iter().find(|session| session.name == name && session.is_active())
     }
 
-    pub fn active_orphan_endpoints(&self) -> HashSet<String> {
+    pub fn active_endpoints(&self) -> HashSet<String> {
         self.sessions
             .iter()
-            .filter(|session| session.is_active() && session.is_orphan() && !session.endpoint.is_empty())
+            .filter(|session| session.is_active() && !session.endpoint.is_empty())
             .map(|session| session.endpoint.clone())
             .collect()
     }
@@ -392,13 +401,15 @@ impl ColabClient {
         run_command(&self.colab_bin, &args, timeout_sec, stdin_text)
     }
 
-    fn colab_python(&self) -> Option<String> {
-        let script = std::fs::canonicalize(&self.colab_bin).ok()?;
-        let text = std::fs::read_to_string(script).ok()?;
-        let interpreter = text.lines().next()?.strip_prefix("#!")?.split_whitespace().next()?.to_string();
-        let path = std::path::Path::new(&interpreter);
-        (path.is_absolute() && path.is_file() && !interpreter.ends_with("/env")).then_some(interpreter)
-    }
+}
+
+pub fn python_behind_launcher(colab_bin: &str) -> Option<String> {
+    let script = std::fs::canonicalize(which(colab_bin)?).ok()?;
+    let text = std::fs::read_to_string(script).ok()?;
+    let interpreter = text.lines().next()?.strip_prefix("#!")?.trim();
+    let path = std::path::Path::new(interpreter);
+    let is_python = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("python"));
+    (path.is_absolute() && is_python && path.is_file()).then(|| interpreter.to_string())
 }
 
 fn run_command(program: &str, args: &[String], timeout_sec: u64, stdin_text: Option<&str>) -> CommandResult {
@@ -510,14 +521,14 @@ impl Colab for ColabClient {
 
     fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome> {
         let clean_endpoint = validate_endpoint(endpoint)?;
-        let Some(python) = self.colab_python() else {
+        let Some(python) = python_behind_launcher(&self.colab_bin) else {
             return Ok(StopOutcome {
                 ok: false,
                 session: clean_endpoint,
                 output: format!("cannot find the Python interpreter that runs {}", self.colab_bin),
             });
         };
-        let args = ["-I".to_string(), "-c".to_string(), UNASSIGN_SCRIPT.to_string(), clean_endpoint.clone()];
+        let args = ["-E".to_string(), "-P".to_string(), "-c".to_string(), UNASSIGN_SCRIPT.to_string(), clean_endpoint.clone()];
         let result = run_command(&python, &args, UNASSIGN_TIMEOUT_SEC, None);
         Ok(StopOutcome {
             ok: result.ok(),
@@ -568,6 +579,39 @@ mod tests {
         assert_eq!(boxed.len(), 1);
         assert_eq!(boxed[0].name, "train-box");
         assert_eq!(boxed[0].accelerator, "G4");
+    }
+
+    #[test]
+    fn the_unassign_interpreter_comes_from_the_launchers_python_shebang() {
+        let dir = std::env::temp_dir().join(format!("fornax-launcher-{}", crate::util::random_hex(5)));
+        std::fs::create_dir_all(dir.join("venv bin")).unwrap();
+        let python = dir.join("venv bin").join("python3");
+        std::fs::write(&python, "").unwrap();
+        let launcher = dir.join("colab-real");
+        std::fs::write(&launcher, format!("#!{}\nimport colab_cli\n", python.display())).unwrap();
+        let linked = dir.join("colab");
+        std::os::unix::fs::symlink(&launcher, &linked).unwrap();
+        let shell = dir.join("colab-sh");
+        std::fs::write(&shell, "#!/bin/sh\n'''exec' '/x/python3' \"$0\"\n").unwrap();
+        let env = dir.join("colab-env");
+        std::fs::write(&env, "#!/usr/bin/env python3\n").unwrap();
+
+        let found = (
+            python_behind_launcher(&linked.to_string_lossy()),
+            python_behind_launcher(&shell.to_string_lossy()),
+            python_behind_launcher(&env.to_string_lossy()),
+            python_behind_launcher(&dir.join("missing").to_string_lossy()),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, (Some(python.to_string_lossy().into_owned()), None, None, None));
+    }
+
+    #[test]
+    fn endpoints_must_be_plain_tokens() {
+        assert_eq!(validate_endpoint(" gpu-l4-s-ut-ass1a0 ").unwrap(), "gpu-l4-s-ut-ass1a0");
+        for bad in ["", "-flag", "../x", "a/b", "a b", "a?b"] {
+            assert_eq!(validate_endpoint(bad).unwrap_err().code, "invalid_endpoint", "{bad}");
+        }
     }
 
     #[test]

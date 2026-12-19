@@ -59,6 +59,7 @@ pub struct FakeState {
     pub appear_on_create: VecDeque<LiveSession>,
     pub unassigned: Vec<String>,
     pub unassign_fails: bool,
+    pub failing_list_calls: Vec<usize>,
 }
 
 pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
@@ -158,6 +159,9 @@ impl Colab for FakeColab {
     fn list_sessions(&self) -> SessionList {
         self.with(|state| {
             state.list_calls += 1;
+            if state.failing_list_calls.contains(&state.list_calls) {
+                return SessionList { ok: false, error: Some("network error".to_string()), sessions: Vec::new() };
+            }
             if !state.sessions_ok {
                 return SessionList { ok: false, error: Some("network error".to_string()), sessions: Vec::new() };
             }
@@ -194,9 +198,8 @@ impl Colab for FakeColab {
                     endpoint: String::new(),
                 });
             }
-            if let Some(appeared) = state.appear_on_create.pop_front() {
-                state.sessions.push(appeared);
-            }
+            let appeared: Vec<LiveSession> = state.appear_on_create.drain(..).collect();
+            state.sessions.extend(appeared);
             Ok(outcome)
         })
     }

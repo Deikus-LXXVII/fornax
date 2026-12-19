@@ -3,8 +3,11 @@
 ### Fixes
 
 - `colab new` now gets 300 seconds instead of 120. A slow L4 or G4 allocation could outlive the old limit: Fornax killed the CLI before it saved the session name, which left an unnamed (`?`) assignment that billed CU and blocked other waits until Colab's idle reaper removed it.
-- A timed-out `colab new` is always recorded in `capacity_events` (`create_timed_out`). Before each request the waiter lists the account's unnamed assignments. If the request times out and a new unnamed assignment of the same accelerator appears, the waiter releases it through `colab_cli`'s `unassign` and records `orphan_released:<endpoint>` or `orphan_release_failed:<endpoint>`. Unnamed assignments that existed before the request, such as notebooks open in a browser, and assignments of other accelerators are never touched. If the list before the request failed, nothing is released and the daemon log says so.
+- A timed-out `colab new` always writes one `capacity_events` row. Its note starts with `create_timed_out` and says what happened to a leftover assignment.
+- Before each request the waiter lists the account's assignments and takes a lease in the new `create_leases` table. After a timeout it releases a leftover assignment through `colab_cli`'s `unassign` only when exactly one new unnamed assignment of the requested accelerator appeared and no other Fornax request for that accelerator is in flight. Anything listed before the request, such as a notebook open in a browser or a named session that later lost its local name, is never released. Two or more candidates, a failed list, or another request in flight leave everything running and say so in the note and on stderr (`~/Library/Logs/fornax-daemon.log` under launchd).
+- `colab sessions` parsing reads the `Hardware:` column, so an endpoint that contains another tier's name or an accelerator Fornax does not know yet is classified correctly.
 - The daemon no longer runs telemetry probes (`colab exec -s ?`) on unnamed assignments. The `sessions` table stores each one under `?:<endpoint>`, so a new one gets its own `first_seen` instead of inheriting an old orphan's row, and two at once no longer collapse into one.
+- A queued wait that allocates after a slow attempt arms its 420-second unclaimed auto-stop from the time the attempt ended, not from when it started. With the longer `colab new` limit, a fallback tier could otherwise be stopped right after it was allocated.
 
 ## 1.2.0
 

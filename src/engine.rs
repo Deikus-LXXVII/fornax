@@ -1055,13 +1055,16 @@ impl Engine {
                 continue;
             }
             self.store.record_wait_attempt(&wait.wait_id, now)?;
-            match self.attempt_wait(&wait, now) {
-                Ok(Some(result)) => self.settle_wait(&wait, &result, now)?,
+            let attempt_started = Instant::now();
+            let attempted = self.attempt_wait(&wait, now);
+            let settled_at = now + attempt_started.elapsed().as_secs() as f64;
+            match attempted {
+                Ok(Some(result)) => self.settle_wait(&wait, &result, settled_at)?,
                 Ok(None) => {}
                 Err(error) => self.settle_wait(
                     &wait,
                     &json!({"allocated": false, "error": error.to_string()}),
-                    now,
+                    settled_at,
                 )?,
             }
         }
