@@ -1062,7 +1062,7 @@ impl Engine {
             let settled_at = clock();
             match attempted {
                 Ok(Some(result)) => self.settle_wait(&wait, &result, settled_at)?,
-                Ok(None) => {}
+                Ok(None) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
                 Err(error) => self.settle_wait(
                     &wait,
                     &json!({"allocated": false, "error": error.to_string()}),

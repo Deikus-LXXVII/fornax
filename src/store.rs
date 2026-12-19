@@ -1426,6 +1426,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn mark_wait_attempt_end(&self, wait_id: &str, now: f64) -> DbResult<()> {
+        self.conn().execute("update gpu_wait_queue set last_attempt_at=? where wait_id=?", params![now, wait_id])?;
+        Ok(())
+    }
+
     pub fn finish_wait(
         &self,
         wait_id: &str,

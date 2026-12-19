@@ -181,3 +181,21 @@ fn polling_probes_named_sessions_but_not_orphans_next_to_them() {
     h.engine.poll_at(1_800_000_000.0).unwrap();
     assert_eq!(h.colab.with(|state| state.exec_calls), 1);
 }
+
+#[test]
+fn an_own_assignment_saved_under_the_requested_name_is_adopted_even_when_listing_fails() {
+    let h = harness(vec![]);
+    timeout_leaving(&h, Some(LiveSession { endpoint: "gpu-l4-ours".to_string(), ..live("miuv6l4", "L4") }), vec![]);
+    let wait = h.engine.enqueue_wait("miuv6l4", &["L4".to_string(), "T4".to_string()], false, 600, 10, 0.0).unwrap();
+    let wait_id = wait["wait_id"].as_str().unwrap().to_string();
+    let row = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
+    h.colab.with(|state| state.sessions_ok = false);
+
+    h.engine.process_queue_at(row.created_at + 1.0).unwrap();
+
+    assert!(h.colab.with(|state| state.released.is_empty()));
+    assert_eq!(h.colab.with(|state| state.create_calls.len()), 1, "no fallback create that would overwrite the name");
+    let settled = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
+    assert_eq!(settled.status, "allocated");
+    assert_eq!(notes(&h), vec!["allocated_after_timeout".to_string()]);
+}

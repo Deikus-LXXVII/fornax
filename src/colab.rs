@@ -159,11 +159,13 @@ pub fn parse_usage_output(text: &str) -> UsageInfo {
 
 pub const ORPHAN_SESSION_NAME: &str = "?";
 pub const CREATE_TIMEOUT_SEC: u64 = 300;
-const RELEASE_TIMEOUT_SEC: u64 = 120;
+const RELEASE_TIMEOUT_SEC: u64 = 180;
 const RELEASED_MARKER: &str = "fornax-released ";
 const NONE_MARKER: &str = "fornax-no-assignment";
 const NAMED_MARKER: &str = "fornax-named ";
-const PINNED_NEW_SCRIPT: &str = r#"import sys, uuid
+const PINNED_NEW_SCRIPT: &str = r#"import sys
+sys.path = [entry for entry in sys.path if entry]
+import uuid
 import colab_cli.commands.session as session_command
 pinned = uuid.UUID(sys.argv[1])
 class PinnedUuid:
@@ -176,7 +178,10 @@ from colab_cli.cli import main
 sys.argv = ["colab"] + sys.argv[2:]
 sys.exit(main())
 "#;
-const RELEASE_OWN_SCRIPT: &str = r#"import sys, time, uuid
+const RELEASE_OWN_SCRIPT: &str = r#"import sys
+sys.path = [entry for entry in sys.path if entry]
+import os, time, uuid
+os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "20")
 from colab_cli.common import state
 from colab_cli.client import Assignment
 from colab_cli.commands.session import resolve_runtime_options
@@ -185,11 +190,14 @@ flag, value, high_mem = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 gpu = value if flag == "--gpu" else None
 tpu = value if flag == "--tpu" else None
 variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
+errors = []
 for attempt in range(4):
     if attempt:
         time.sleep(15)
-    found = state.client._get_assignment(notebook_hash, variant, accelerator, shape)
-    if isinstance(found, Assignment):
+    try:
+        found = state.client._get_assignment(notebook_hash, variant, accelerator, shape)
+        if not isinstance(found, Assignment):
+            continue
         named = [s.name for s in state.store.list().values() if s.endpoint == found.endpoint]
         if named:
             print("fornax-named " + found.endpoint + " " + named[0])
@@ -197,6 +205,11 @@ for attempt in range(4):
         state.client.unassign(found.endpoint)
         print("fornax-released " + found.endpoint)
         sys.exit(0)
+    except Exception as error:
+        errors.append(type(error).__name__ + ": " + str(error)[:200])
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
 print("fornax-no-assignment")
 "#;
 
@@ -222,6 +235,9 @@ impl ReleaseOutcome {
 }
 
 fn parse_release_output(result: &CommandResult) -> ReleaseOutcome {
+    if !result.ok() {
+        return ReleaseOutcome::Failed { output: result.combined() };
+    }
     let lines = result.stdout.lines().map(str::trim);
     for line in lines {
         if let Some(endpoint) = line.strip_prefix(RELEASED_MARKER) {
@@ -468,7 +484,7 @@ impl ColabClient {
             return (self.run(args, CREATE_TIMEOUT_SEC, None), None);
         };
         let hash = notebook_hash();
-        let mut pinned = vec!["-E".to_string(), "-P".to_string(), "-c".to_string(), PINNED_NEW_SCRIPT.to_string(), hash.clone()];
+        let mut pinned = vec!["-E".to_string(), "-c".to_string(), PINNED_NEW_SCRIPT.to_string(), hash.clone()];
         pinned.extend(args);
         (run_command(&python, &pinned, CREATE_TIMEOUT_SEC, None), Some(hash))
     }
@@ -480,7 +496,8 @@ pub fn python_behind_launcher(colab_bin: &str) -> Option<String> {
     let interpreter = text.lines().next()?.strip_prefix("#!")?.trim();
     let path = std::path::Path::new(interpreter);
     let is_python = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("python"));
-    (path.is_absolute() && is_python && path.is_file()).then(|| interpreter.to_string())
+    let runs_colab_cli = text.contains("from colab_cli.cli import main");
+    (path.is_absolute() && is_python && runs_colab_cli && path.is_file()).then(|| interpreter.to_string())
 }
 
 fn run_command(program: &str, args: &[String], timeout_sec: u64, stdin_text: Option<&str>) -> CommandResult {
@@ -608,7 +625,6 @@ impl Colab for ColabClient {
         let high_mem = if outcome.runtime_args.iter().any(|arg| arg == "--high-mem") { "1" } else { "0" };
         let args = [
             "-E".to_string(),
-            "-P".to_string(),
             "-c".to_string(),
             RELEASE_OWN_SCRIPT.to_string(),
             hash.clone(),
@@ -670,7 +686,9 @@ mod tests {
         let python = dir.join("venv bin").join("python3");
         std::fs::write(&python, "").unwrap();
         let launcher = dir.join("colab-real");
-        std::fs::write(&launcher, format!("#!{}\nimport colab_cli\n", python.display())).unwrap();
+        std::fs::write(&launcher, format!("#!{}\nfrom colab_cli.cli import main\n", python.display())).unwrap();
+        let wrapper = dir.join("colab-wrapper");
+        std::fs::write(&wrapper, format!("#!{}\nimport subprocess\n", python.display())).unwrap();
         let linked = dir.join("colab");
         std::os::unix::fs::symlink(&launcher, &linked).unwrap();
         let shell = dir.join("colab-sh");
@@ -683,9 +701,10 @@ mod tests {
             python_behind_launcher(&shell.to_string_lossy()),
             python_behind_launcher(&env.to_string_lossy()),
             python_behind_launcher(&dir.join("missing").to_string_lossy()),
+            python_behind_launcher(&wrapper.to_string_lossy()),
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found, (Some(python.to_string_lossy().into_owned()), None, None, None));
+        assert_eq!(found, (Some(python.to_string_lossy().into_owned()), None, None, None, None));
     }
 
     #[test]
@@ -708,6 +727,10 @@ mod tests {
             parse_release_output(&result("", 1)),
             ReleaseOutcome::Failed { output: "Traceback".to_string() }
         );
+        assert_eq!(
+            parse_release_output(&result("fornax-released gpu-l4-x\n", 124)),
+            ReleaseOutcome::Failed { output: "fornax-released gpu-l4-x\n\nTraceback".to_string() }
+        );
     }
 
     #[test]
@@ -727,4 +750,145 @@ mod tests {
         let result = client.exec_python("sess", "print(1)", 5).unwrap();
         assert_eq!(result.returncode, 127);
     }
+
+    struct StubColabCli {
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for StubColabCli {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const STUB_INIT: &str = "import time\ntime.sleep = lambda seconds: None\n";
+    const STUB_CLIENT: &str = "class Assignment:\n    def __init__(self, endpoint):\n        self.endpoint = endpoint\n";
+    const STUB_SESSION: &str = "import uuid\ndef resolve_runtime_options(gpu=None, tpu=None, *, high_mem=False):\n    return ('v', (gpu, tpu, high_mem), 's')\n";
+    const STUB_CLI: &str = "import sys\nfrom colab_cli.commands import session\ndef main():\n    print('nbh', session.uuid.uuid4(), sys.argv[1:])\n    return 0\n";
+    const STUB_COMMON: &str = r#"import json, os
+from colab_cli.client import Assignment
+here = os.path.dirname(__file__)
+plan = json.load(open(os.path.join(here, "plan.json")))
+def log(line):
+    with open(os.path.join(here, "calls.log"), "a") as handle:
+        handle.write(line + "\n")
+class Named:
+    def __init__(self, name, endpoint):
+        self.name, self.endpoint = name, endpoint
+class Store:
+    def list(self):
+        return {name: Named(name, endpoint) for name, endpoint in plan.get("local", {}).items()}
+class Client:
+    def _get_assignment(self, notebook_hash, variant, accelerator, shape):
+        log("get " + str(notebook_hash) + " " + json.dumps(accelerator))
+        answers = plan["answers"]
+        answer = answers.pop(0) if answers else None
+        if answer == "error":
+            raise RuntimeError("HTTP 503")
+        return Assignment(answer) if answer else object()
+    def unassign(self, endpoint):
+        log("unassign " + endpoint)
+class State:
+    client = Client()
+    store = Store()
+state = State()
+"#;
+
+    impl StubColabCli {
+        fn new(plan: Value) -> StubColabCli {
+            let dir = std::env::temp_dir().join(format!("fornax-stub-colab-{}", crate::util::random_hex(5)));
+            let package = dir.join("colab_cli");
+            std::fs::create_dir_all(package.join("commands")).unwrap();
+            for (path, text) in [
+                ("__init__.py", STUB_INIT),
+                ("client.py", STUB_CLIENT),
+                ("common.py", STUB_COMMON),
+                ("cli.py", STUB_CLI),
+                ("commands/__init__.py", ""),
+                ("commands/session.py", STUB_SESSION),
+                ("plan.json", &plan.to_string()),
+            ] {
+                std::fs::write(package.join(path), text).unwrap();
+            }
+            StubColabCli { dir }
+        }
+
+        fn run(&self, script: &str, args: &[&str]) -> CommandResult {
+            let python = which("python3").expect("python3 on PATH for script tests");
+            let mut command_args = vec![
+                "-c".to_string(),
+                format!(
+                    "import sys\nsys.path.insert(0, {:?})\nexec(compile({:?}, 'script', 'exec'))",
+                    self.dir.display().to_string(),
+                    script
+                ),
+            ];
+            command_args.extend(args.iter().map(|arg| arg.to_string()));
+            run_command(&python.to_string_lossy(), &command_args, 30, None)
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("colab_cli").join("calls.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    const HASH: &str = "0123abcd-0000-4000-8000-00000000abcd";
+
+    #[test]
+    fn the_pinned_script_hands_its_hash_to_the_assignment_and_passes_the_cli_arguments() {
+        let stub = StubColabCli::new(json!({"answers": []}));
+        let result = stub.run(PINNED_NEW_SCRIPT, &[HASH, "new", "-s", "job", "--gpu", "L4"]);
+        assert!(result.ok(), "{}", result.combined());
+        assert_eq!(result.stdout.trim(), format!("nbh {HASH} ['new', '-s', 'job', '--gpu', 'L4']"));
+    }
+
+    #[test]
+    fn the_release_script_releases_only_the_hashs_unnamed_assignment() {
+        let stub = StubColabCli::new(json!({"answers": ["gpu-l4-ours"], "local": {"other": "gpu-l4-other"}}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
+        assert_eq!(parse_release_output(&result), ReleaseOutcome::Released { endpoint: "gpu-l4-ours".to_string() });
+        assert_eq!(stub.calls(), vec![format!("get {HASH} [\"L4\", null, false]"), "unassign gpu-l4-ours".to_string()]);
+    }
+
+    #[test]
+    fn the_release_script_keeps_an_assignment_that_has_a_local_name() {
+        let stub = StubColabCli::new(json!({"answers": ["gpu-l4-ours"], "local": {"job": "gpu-l4-ours"}}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--tpu", "V6E1", "1"]);
+        assert_eq!(
+            parse_release_output(&result),
+            ReleaseOutcome::Named { endpoint: "gpu-l4-ours".to_string(), session: "job".to_string() }
+        );
+        assert_eq!(stub.calls(), vec![format!("get {HASH} [null, \"V6E1\", true]")]);
+    }
+
+    #[test]
+    fn the_release_script_asks_four_times_then_reports_no_assignment() {
+        let stub = StubColabCli::new(json!({"answers": []}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "", "", "0"]);
+        assert_eq!(parse_release_output(&result), ReleaseOutcome::NoAssignment);
+        assert_eq!(stub.calls().len(), 4);
+        assert!(stub.calls().iter().all(|call| call.ends_with("[null, null, false]")));
+    }
+
+    #[test]
+    fn the_release_script_survives_a_transient_error_and_finds_a_late_assignment() {
+        let stub = StubColabCli::new(json!({"answers": ["error", null, "gpu-l4-late"]}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
+        assert_eq!(parse_release_output(&result), ReleaseOutcome::Released { endpoint: "gpu-l4-late".to_string() });
+        assert_eq!(stub.calls().len(), 4);
+    }
+
+    #[test]
+    fn the_release_script_fails_loudly_when_every_lookup_errors() {
+        let stub = StubColabCli::new(json!({"answers": ["error", "error", "error", "error"]}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
+        assert_eq!(result.returncode, 1);
+        let ReleaseOutcome::Failed { output } = parse_release_output(&result) else { panic!("expected a failure") };
+        assert!(output.contains("RuntimeError: HTTP 503"), "{output}");
+    }
+
 }
