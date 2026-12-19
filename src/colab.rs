@@ -2,7 +2,7 @@ use crate::capabilities::{
     probe_cli_capabilities, validate_existing_session_arg, validate_runtime_request,
     validate_session_name, CliCapabilities,
 };
-use crate::errors::ValidationResult;
+use crate::errors::{CapabilityValidationError, ValidationResult};
 use crate::scrub::scrub_colab_output;
 use crate::util::{run_process, truncate_chars};
 use regex::Regex;
@@ -39,6 +39,8 @@ static USAGE_RATE_RE: LazyLock<Regex> =
 static TIER_RATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     ci(r"\b(H100|G4|A100|L4|T4|v5e1|v6e1|CPU)\b[^\n]*?([0-9]+\.[0-9]+)[ \t]*(?:u/h|cu/h|units?/h|/hr)")
 });
+static ENDPOINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$").expect("endpoint regex"));
 static BRACKET_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^\]]+)\]\s*(.*)$").expect("bracket regex"));
 static STATUS_STOPPED_RE: LazyLock<Regex> =
@@ -154,18 +156,61 @@ pub fn parse_usage_output(text: &str) -> UsageInfo {
     info
 }
 
-#[derive(Debug, Clone, PartialEq)]
+pub const ORPHAN_SESSION_NAME: &str = "?";
+pub const CREATE_TIMEOUT_SEC: u64 = 300;
+const UNASSIGN_TIMEOUT_SEC: u64 = 60;
+const UNASSIGN_SCRIPT: &str =
+    "import sys\nfrom colab_cli.common import state\nstate.client.unassign(sys.argv[1])\nprint('[colab] Assignment released.')\n";
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveSession {
     pub name: String,
     pub accelerator: String,
     pub status: String,
     pub details: String,
+    pub endpoint: String,
 }
 
 impl LiveSession {
     pub fn is_active(&self) -> bool {
         self.status != "stopped"
     }
+
+    pub fn is_orphan(&self) -> bool {
+        self.name == ORPHAN_SESSION_NAME
+    }
+
+    pub fn key(&self) -> String {
+        if self.is_orphan() && !self.endpoint.is_empty() {
+            format!("{ORPHAN_SESSION_NAME}:{}", self.endpoint)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+fn leading_endpoint(rest: &str) -> String {
+    let candidate = rest.split(['|', '│']).next().unwrap_or_default().trim();
+    if ENDPOINT_RE.is_match(candidate) {
+        candidate.to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn validate_endpoint(endpoint: &str) -> ValidationResult<String> {
+    let cleaned = endpoint.trim();
+    if ENDPOINT_RE.is_match(cleaned) {
+        return Ok(cleaned.to_string());
+    }
+    Err(CapabilityValidationError::new(
+        "invalid_endpoint",
+        format!("'{cleaned}' is not a Colab assignment endpoint"),
+        "endpoint",
+        json!(cleaned),
+        json!("letters, digits, '.', '_' or '-', starting with a letter or digit"),
+        "Pass the endpoint shown after '[?]' in 'colab sessions'.",
+    ))
 }
 
 fn detect_status(rest: &str) -> String {
@@ -202,16 +247,19 @@ pub fn parse_sessions_output(text: &str) -> Vec<LiveSession> {
         if let Some(captures) = BRACKET_LINE_RE.captures(stripped) {
             let name = captures[1].trim().to_string();
             let rest = captures[2].trim().to_string();
-            if name.is_empty() || LOG_LEVEL_BRACKETS.contains(&name.to_uppercase().as_str()) || seen.contains(&name) {
+            if name.is_empty() || LOG_LEVEL_BRACKETS.contains(&name.to_uppercase().as_str()) {
                 continue;
             }
-            seen.insert(name.clone());
-            sessions.push(LiveSession {
+            let session = LiveSession {
                 name,
                 accelerator: detect_accelerator(&rest),
                 status: detect_status(&rest),
                 details: truncate_chars(&rest, 240),
-            });
+                endpoint: leading_endpoint(&rest),
+            };
+            if seen.insert(session.key()) {
+                sessions.push(session);
+            }
             continue;
         }
         let has_separator = stripped.contains('|') || stripped.contains('│');
@@ -233,6 +281,7 @@ pub fn parse_sessions_output(text: &str) -> Vec<LiveSession> {
                         accelerator: detect_accelerator(&rest),
                         status: detect_status(&rest),
                         details: truncate_chars(&rest, 240),
+                        endpoint: String::new(),
                     });
                 }
             }
@@ -262,6 +311,14 @@ impl SessionList {
 
     pub fn find_active(&self, name: &str) -> Option<&LiveSession> {
         self.sessions.iter().find(|session| session.name == name && session.is_active())
+    }
+
+    pub fn active_orphan_endpoints(&self) -> HashSet<String> {
+        self.sessions
+            .iter()
+            .filter(|session| session.is_active() && session.is_orphan() && !session.endpoint.is_empty())
+            .map(|session| session.endpoint.clone())
+            .collect()
     }
 }
 
@@ -318,6 +375,7 @@ pub trait Colab: Send + Sync {
     fn capabilities(&self) -> CliCapabilities;
     fn create_session(&self, name: &str, accelerator: &str, high_mem: bool) -> ValidationResult<CreateOutcome>;
     fn stop_session(&self, name: &str) -> ValidationResult<StopOutcome>;
+    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome>;
     fn exec_python(&self, session: &str, code: &str, timeout_sec: u64) -> ValidationResult<CommandResult>;
 }
 
@@ -331,28 +389,40 @@ impl ColabClient {
     }
 
     fn run(&self, args: Vec<String>, timeout_sec: u64, stdin_text: Option<&str>) -> CommandResult {
-        let output = run_process(&self.colab_bin, &args, stdin_text, Duration::from_secs(timeout_sec));
-        if output.spawn_failed {
-            return CommandResult {
-                returncode: 127,
-                stdout: String::new(),
-                stderr: format!("colab binary not found: {}", self.colab_bin),
-            };
-        }
-        let stdout = scrub_colab_output(&output.stdout);
-        let stderr = scrub_colab_output(&output.stderr);
-        if output.timed_out {
-            return CommandResult {
-                returncode: 124,
-                stdout,
-                stderr: format!("{stderr}\ncommand timed out").trim().to_string(),
-            };
-        }
-        CommandResult {
-            returncode: output.code.unwrap_or(-1),
+        run_command(&self.colab_bin, &args, timeout_sec, stdin_text)
+    }
+
+    fn colab_python(&self) -> Option<String> {
+        let script = std::fs::canonicalize(&self.colab_bin).ok()?;
+        let text = std::fs::read_to_string(script).ok()?;
+        let interpreter = text.lines().next()?.strip_prefix("#!")?.split_whitespace().next()?.to_string();
+        let path = std::path::Path::new(&interpreter);
+        (path.is_absolute() && path.is_file() && !interpreter.ends_with("/env")).then_some(interpreter)
+    }
+}
+
+fn run_command(program: &str, args: &[String], timeout_sec: u64, stdin_text: Option<&str>) -> CommandResult {
+    let output = run_process(program, args, stdin_text, Duration::from_secs(timeout_sec));
+    if output.spawn_failed {
+        return CommandResult {
+            returncode: 127,
+            stdout: String::new(),
+            stderr: format!("binary not found: {program}"),
+        };
+    }
+    let stdout = scrub_colab_output(&output.stdout);
+    let stderr = scrub_colab_output(&output.stderr);
+    if output.timed_out {
+        return CommandResult {
+            returncode: 124,
             stdout,
-            stderr,
-        }
+            stderr: format!("{stderr}\ncommand timed out").trim().to_string(),
+        };
+    }
+    CommandResult {
+        returncode: output.code.unwrap_or(-1),
+        stdout,
+        stderr,
     }
 }
 
@@ -405,7 +475,7 @@ impl Colab for ColabClient {
                 args.push("--high-mem".to_string());
             }
         }
-        let result = self.run(args, 120, None);
+        let result = self.run(args, CREATE_TIMEOUT_SEC, None);
         let combined = result.combined();
         let failed = !result.ok();
         let is_quota = failed && QUOTA_ERROR_RE.is_match(&combined);
@@ -434,6 +504,24 @@ impl Colab for ColabClient {
         Ok(StopOutcome {
             ok: result.ok(),
             session: clean_name,
+            output: truncate_chars(&result.combined(), 400),
+        })
+    }
+
+    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome> {
+        let clean_endpoint = validate_endpoint(endpoint)?;
+        let Some(python) = self.colab_python() else {
+            return Ok(StopOutcome {
+                ok: false,
+                session: clean_endpoint,
+                output: format!("cannot find the Python interpreter that runs {}", self.colab_bin),
+            });
+        };
+        let args = ["-I".to_string(), "-c".to_string(), UNASSIGN_SCRIPT.to_string(), clean_endpoint.clone()];
+        let result = run_command(&python, &args, UNASSIGN_TIMEOUT_SEC, None);
+        Ok(StopOutcome {
+            ok: result.ok(),
+            session: clean_endpoint,
             output: truncate_chars(&result.combined(), 400),
         })
     }

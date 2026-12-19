@@ -56,6 +56,9 @@ pub struct FakeState {
     pub exec_calls: usize,
     pub launch_scripts: Vec<String>,
     pub exec_hook: Option<ExecHook>,
+    pub appear_on_create: VecDeque<LiveSession>,
+    pub unassigned: Vec<String>,
+    pub unassign_fails: bool,
 }
 
 pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
@@ -71,6 +74,27 @@ pub fn live(name: &str, accelerator: &str) -> LiveSession {
         accelerator: accelerator.to_string(),
         status: "running".to_string(),
         details: format!("GPU {accelerator}"),
+        endpoint: String::new(),
+    }
+}
+
+pub fn orphan(endpoint: &str, accelerator: &str) -> LiveSession {
+    LiveSession {
+        name: "?".to_string(),
+        accelerator: accelerator.to_string(),
+        status: "running".to_string(),
+        details: format!("{endpoint} | Hardware: {accelerator}"),
+        endpoint: endpoint.to_string(),
+    }
+}
+
+pub fn create_timeout() -> CreateOutcome {
+    CreateOutcome {
+        ok: false,
+        returncode: 124,
+        timed_out: true,
+        output: "command timed out".to_string(),
+        ..CreateOutcome::success("", "")
     }
 }
 
@@ -167,7 +191,11 @@ impl Colab for FakeColab {
                     accelerator: outcome.accelerator.clone(),
                     status: "running".to_string(),
                     details: format!("GPU {}", outcome.accelerator),
+                    endpoint: String::new(),
                 });
+            }
+            if let Some(appeared) = state.appear_on_create.pop_front() {
+                state.sessions.push(appeared);
             }
             Ok(outcome)
         })
@@ -181,6 +209,17 @@ impl Colab for FakeColab {
             state.stopped.push(name.to_string());
             state.sessions.retain(|session| session.name != name);
             Ok(StopOutcome { ok: true, session: name.to_string(), output: "stopped".to_string() })
+        })
+    }
+
+    fn unassign_endpoint(&self, endpoint: &str) -> ValidationResult<StopOutcome> {
+        self.with(|state| {
+            state.unassigned.push(endpoint.to_string());
+            if state.unassign_fails {
+                return Ok(StopOutcome { ok: false, session: endpoint.to_string(), output: "unassign failed".to_string() });
+            }
+            state.sessions.retain(|session| session.endpoint != endpoint);
+            Ok(StopOutcome { ok: true, session: endpoint.to_string(), output: "released".to_string() })
         })
     }
 

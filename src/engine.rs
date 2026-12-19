@@ -342,7 +342,7 @@ impl Engine {
         let mut webhooks_sent = 0usize;
 
         if sessions_ok {
-            for session in &live_active {
+            for session in live_active.iter().filter(|session| !session.is_orphan()) {
                 let session_jobs = jobs_by_session.get(&session.name).cloned().unwrap_or_default();
                 let due = !session_jobs.is_empty()
                     || state

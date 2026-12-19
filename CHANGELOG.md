@@ -1,3 +1,11 @@
+## Unreleased
+
+### Fixes
+
+- `colab new` now gets 300 seconds instead of 120. A slow L4 or G4 allocation could outlive the old limit: Fornax killed the CLI before it saved the session name, which left an unnamed (`?`) assignment that billed CU and blocked other waits until Colab's idle reaper removed it.
+- A timed-out `colab new` is always recorded in `capacity_events` (`create_timed_out`). Before each request the waiter lists the account's unnamed assignments. If the request times out and a new unnamed assignment of the same accelerator appears, the waiter releases it through `colab_cli`'s `unassign` and records `orphan_released:<endpoint>` or `orphan_release_failed:<endpoint>`. Unnamed assignments that existed before the request, such as notebooks open in a browser, and assignments of other accelerators are never touched. If the list before the request failed, nothing is released and the daemon log says so.
+- The daemon no longer runs telemetry probes (`colab exec -s ?`) on unnamed assignments. The `sessions` table stores each one under `?:<endpoint>`, so a new one gets its own `first_seen` instead of inheriting an old orphan's row, and two at once no longer collapse into one.
+
 ## 1.2.0
 
 ### Artifact delivery

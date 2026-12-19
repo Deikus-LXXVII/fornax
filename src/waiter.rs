@@ -1,9 +1,10 @@
 use crate::capabilities::{validate_runtime_request, validate_session_name};
-use crate::colab::Colab;
+use crate::colab::{Colab, SessionList};
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::store::{CapacityEvent, Store};
 use crate::util::{now_ts, random_unit, truncate_chars};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub struct AttemptContext<'a> {
@@ -32,6 +33,8 @@ pub fn attempt_tier(
     attempts: &mut Vec<Value>,
 ) -> ToolResult<Option<Value>> {
     let tier_started = Instant::now();
+    let before = context.colab.list_sessions();
+    let orphans_before = before.ok.then(|| before.active_orphan_endpoints());
     let outcome = context.colab.create_session(context.session, tier, context.high_mem)?;
     let elapsed = context.elapsed();
 
@@ -58,12 +61,21 @@ pub fn attempt_tier(
                     "attempts": attempts,
                 })));
             }
+            release_orphans_after_timeout(context, tier, orphans_before.as_ref(), &check)?;
+        } else {
+            eprintln!(
+                "fornax create timed out session={} tier={tier}; orphan check skipped: {}",
+                context.session,
+                check.error.unwrap_or_default()
+            );
         }
     }
 
-    if outcome.ok || outcome.capacity_limited {
+    if outcome.ok || outcome.capacity_limited || outcome.timed_out {
         let note = if outcome.ok {
             "allocated".to_string()
+        } else if outcome.timed_out {
+            "create_timed_out".to_string()
         } else {
             truncate_chars(&outcome.output, 200)
         };
@@ -130,6 +142,50 @@ pub fn attempt_tier(
         return Ok(Some(failure(json!({"error": outcome.output}))));
     }
     Ok(None)
+}
+
+fn release_orphans_after_timeout(
+    context: &AttemptContext<'_>,
+    tier: &str,
+    orphans_before: Option<&HashSet<String>>,
+    listed: &SessionList,
+) -> ToolResult<()> {
+    let Some(before) = orphans_before else {
+        eprintln!(
+            "fornax create timed out session={} tier={tier}; orphan check skipped: no session list from before the request",
+            context.session
+        );
+        return Ok(());
+    };
+    let new_orphans = listed.sessions.iter().filter(|session| {
+        session.is_active()
+            && session.is_orphan()
+            && !session.endpoint.is_empty()
+            && !before.contains(&session.endpoint)
+            && same_accelerator(&session.accelerator, tier)
+    });
+    for orphan in new_orphans {
+        let released = context.colab.unassign_endpoint(&orphan.endpoint)?;
+        let outcome = if released.ok { "orphan_released" } else { "orphan_release_failed" };
+        let note = format!("{outcome}:{}", orphan.endpoint);
+        eprintln!(
+            "fornax create timed out session={} tier={tier}; {note} {}",
+            context.session,
+            released.output.replace('\n', " | ")
+        );
+        context.store.record_capacity_event(
+            &CapacityEvent {
+                accelerator: tier,
+                success: false,
+                capacity_limited: false,
+                wait_sec: context.elapsed(),
+                session_name: context.session,
+                note: &note,
+            },
+            now_ts(),
+        )?;
+    }
+    Ok(())
 }
 
 fn same_accelerator(left: &str, right: &str) -> bool {

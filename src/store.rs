@@ -857,7 +857,8 @@ impl Store {
     ) -> DbResult<()> {
         let conn = self.conn();
         for live in live_sessions {
-            let probe = probes.get(&live.name);
+            let key = live.key();
+            let probe = probes.get(&key);
             let gpu = probe.and_then(|probe| probe.gpus.first());
             if let Some(probe) = probe {
                 conn.execute(
@@ -873,7 +874,7 @@ impl Store {
                         disk_free_gb=excluded.disk_free_gb, top_procs_json=excluded.top_procs_json",
                     rusqlite::params_from_iter(
                         [
-                            SqlValue::from(live.name.clone()),
+                            SqlValue::from(key.clone()),
                             SqlValue::from(if live.accelerator.is_empty() { "CPU".to_string() } else { live.accelerator.clone() }),
                             SqlValue::from(if live.status.is_empty() { "running".to_string() } else { live.status.clone() }),
                             SqlValue::from(live.details.clone()),
@@ -900,7 +901,7 @@ impl Store {
                      on conflict(name) do update set accelerator=excluded.accelerator, status=excluded.status,
                         details=excluded.details, last_seen=excluded.last_seen",
                     params![
-                        live.name,
+                        key,
                         if live.accelerator.is_empty() { "CPU" } else { live.accelerator.as_str() },
                         if live.status.is_empty() { "running" } else { live.status.as_str() },
                         live.details,
@@ -910,7 +911,7 @@ impl Store {
                 )?;
             }
         }
-        let live_names: Vec<&str> = live_sessions.iter().map(|live| live.name.as_str()).collect();
+        let live_keys: Vec<String> = live_sessions.iter().map(LiveSession::key).collect();
         let stored: Vec<String> = {
             let mut statement = conn.prepare("select name from sessions where status != 'stopped'")?;
             let names = statement
@@ -919,7 +920,7 @@ impl Store {
             names
         };
         for name in stored {
-            if !live_names.contains(&name.as_str()) {
+            if !live_keys.contains(&name) {
                 conn.execute(
                     "update sessions set status='stopped', last_seen=?, auto_stop_after_ts=null, auto_stop_reason=null where name=?",
                     params![now, name],
