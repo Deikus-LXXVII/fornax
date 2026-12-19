@@ -181,7 +181,7 @@ sys.exit(main())
 const RELEASE_OWN_SCRIPT: &str = r#"import sys
 sys.path = [entry for entry in sys.path if entry]
 import os, time, uuid
-os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "20")
+os.environ["COLAB_CLI_REQUEST_TIMEOUT"] = "20"
 from colab_cli.common import state
 from colab_cli.client import Assignment
 from colab_cli.commands.session import resolve_runtime_options
@@ -190,12 +190,13 @@ flag, value, high_mem = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 gpu = value if flag == "--gpu" else None
 tpu = value if flag == "--tpu" else None
 variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
-errors = []
+last_error = None
 for attempt in range(4):
     if attempt:
         time.sleep(15)
     try:
         found = state.client._get_assignment(notebook_hash, variant, accelerator, shape)
+        last_error = None
         if not isinstance(found, Assignment):
             continue
         named = [s.name for s in state.store.list().values() if s.endpoint == found.endpoint]
@@ -206,9 +207,9 @@ for attempt in range(4):
         print("fornax-released " + found.endpoint)
         sys.exit(0)
     except Exception as error:
-        errors.append(type(error).__name__ + ": " + str(error)[:200])
-if errors:
-    print("\n".join(errors), file=sys.stderr)
+        last_error = type(error).__name__ + ": " + str(error)[:200]
+if last_error:
+    print(last_error, file=sys.stderr)
     sys.exit(1)
 print("fornax-no-assignment")
 "#;
@@ -763,7 +764,7 @@ mod tests {
 
     const STUB_INIT: &str = "import time\ntime.sleep = lambda seconds: None\n";
     const STUB_CLIENT: &str = "class Assignment:\n    def __init__(self, endpoint):\n        self.endpoint = endpoint\n";
-    const STUB_SESSION: &str = "import uuid\ndef resolve_runtime_options(gpu=None, tpu=None, *, high_mem=False):\n    return ('v', (gpu, tpu, high_mem), 's')\n";
+    const STUB_SESSION: &str = "import uuid\ndef resolve_runtime_options(gpu=None, tpu=None, *, high_mem=False):\n    return ('variant', [gpu, tpu, high_mem], 'shape')\n";
     const STUB_CLI: &str = "import sys\nfrom colab_cli.commands import session\ndef main():\n    print('nbh', session.uuid.uuid4(), sys.argv[1:])\n    return 0\n";
     const STUB_COMMON: &str = r#"import json, os
 from colab_cli.client import Assignment
@@ -780,7 +781,7 @@ class Store:
         return {name: Named(name, endpoint) for name, endpoint in plan.get("local", {}).items()}
 class Client:
     def _get_assignment(self, notebook_hash, variant, accelerator, shape):
-        log("get " + str(notebook_hash) + " " + json.dumps(accelerator))
+        log("get " + str(notebook_hash) + " " + json.dumps([variant, accelerator, shape, os.environ.get("COLAB_CLI_REQUEST_TIMEOUT"), "" in __import__("sys").path]))
         answers = plan["answers"]
         answer = answers.pop(0) if answers else None
         if answer == "error":
@@ -816,9 +817,10 @@ state = State()
         fn run(&self, script: &str, args: &[&str]) -> CommandResult {
             let python = which("python3").expect("python3 on PATH for script tests");
             let mut command_args = vec![
+                "-E".to_string(),
                 "-c".to_string(),
                 format!(
-                    "import sys\nsys.path.insert(0, {:?})\nexec(compile({:?}, 'script', 'exec'))",
+                    "import sys\nsys.path.insert(0, {:?})\nsys.path.insert(0, '')\nexec(compile({:?}, 'script', 'exec'))",
                     self.dir.display().to_string(),
                     script
                 ),
@@ -851,7 +853,13 @@ state = State()
         let stub = StubColabCli::new(json!({"answers": ["gpu-l4-ours"], "local": {"other": "gpu-l4-other"}}));
         let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
         assert_eq!(parse_release_output(&result), ReleaseOutcome::Released { endpoint: "gpu-l4-ours".to_string() });
-        assert_eq!(stub.calls(), vec![format!("get {HASH} [\"L4\", null, false]"), "unassign gpu-l4-ours".to_string()]);
+        assert_eq!(
+            stub.calls(),
+            vec![
+                format!("get {HASH} [\"variant\", [\"L4\", null, false], \"shape\", \"20\", false]"),
+                "unassign gpu-l4-ours".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -862,7 +870,7 @@ state = State()
             parse_release_output(&result),
             ReleaseOutcome::Named { endpoint: "gpu-l4-ours".to_string(), session: "job".to_string() }
         );
-        assert_eq!(stub.calls(), vec![format!("get {HASH} [null, \"V6E1\", true]")]);
+        assert_eq!(stub.calls(), vec![format!("get {HASH} [\"variant\", [null, \"V6E1\", true], \"shape\", \"20\", false]")]);
     }
 
     #[test]
@@ -871,7 +879,7 @@ state = State()
         let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "", "", "0"]);
         assert_eq!(parse_release_output(&result), ReleaseOutcome::NoAssignment);
         assert_eq!(stub.calls().len(), 4);
-        assert!(stub.calls().iter().all(|call| call.ends_with("[null, null, false]")));
+        assert!(stub.calls().iter().all(|call| call.contains("[null, null, false]")), "{:?}", stub.calls());
     }
 
     #[test]
@@ -880,6 +888,20 @@ state = State()
         let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
         assert_eq!(parse_release_output(&result), ReleaseOutcome::Released { endpoint: "gpu-l4-late".to_string() });
         assert_eq!(stub.calls().len(), 4);
+    }
+
+    #[test]
+    fn an_error_followed_by_clean_lookups_means_no_assignment() {
+        let stub = StubColabCli::new(json!({"answers": ["error", null, null, null]}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
+        assert_eq!(parse_release_output(&result), ReleaseOutcome::NoAssignment);
+    }
+
+    #[test]
+    fn a_failing_last_lookup_is_a_failure() {
+        let stub = StubColabCli::new(json!({"answers": [null, null, null, "error"]}));
+        let result = stub.run(RELEASE_OWN_SCRIPT, &[HASH, "--gpu", "L4", "0"]);
+        assert!(matches!(parse_release_output(&result), ReleaseOutcome::Failed { .. }));
     }
 
     #[test]

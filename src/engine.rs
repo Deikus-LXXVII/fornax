@@ -1062,6 +1062,9 @@ impl Engine {
             let settled_at = clock();
             match attempted {
                 Ok(Some(result)) => self.settle_wait(&wait, &result, settled_at)?,
+                Ok(None) if settled_at >= wait.deadline_at => {
+                    self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), settled_at)?
+                }
                 Ok(None) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
                 Err(error) => self.settle_wait(
                     &wait,
