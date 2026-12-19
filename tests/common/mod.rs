@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use fornax::capabilities::{default_cli_capabilities, CliCapabilities};
-use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, SessionList, StopOutcome, UsageInfo};
+use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, ReleaseOutcome, SessionList, StopOutcome, UsageInfo};
 use fornax::config::Config;
 use fornax::engine::Engine;
 use fornax::errors::ValidationResult;
@@ -56,6 +56,12 @@ pub struct FakeState {
     pub exec_calls: usize,
     pub launch_scripts: Vec<String>,
     pub exec_hook: Option<ExecHook>,
+    pub appear_on_create: VecDeque<LiveSession>,
+    pub own_on_create: Option<LiveSession>,
+    pub own_by_hash: HashMap<String, String>,
+    pub hashless_creates: bool,
+    pub released: Vec<String>,
+    pub release_fails: bool,
 }
 
 pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
@@ -71,6 +77,27 @@ pub fn live(name: &str, accelerator: &str) -> LiveSession {
         accelerator: accelerator.to_string(),
         status: "running".to_string(),
         details: format!("GPU {accelerator}"),
+        endpoint: String::new(),
+    }
+}
+
+pub fn orphan(endpoint: &str, accelerator: &str) -> LiveSession {
+    LiveSession {
+        name: "?".to_string(),
+        accelerator: accelerator.to_string(),
+        status: "running".to_string(),
+        details: format!("{endpoint} | Hardware: {accelerator}"),
+        endpoint: endpoint.to_string(),
+    }
+}
+
+pub fn create_timeout() -> CreateOutcome {
+    CreateOutcome {
+        ok: false,
+        returncode: 124,
+        timed_out: true,
+        output: "command timed out".to_string(),
+        ..CreateOutcome::success("", "")
     }
 }
 
@@ -167,8 +194,19 @@ impl Colab for FakeColab {
                     accelerator: outcome.accelerator.clone(),
                     status: "running".to_string(),
                     details: format!("GPU {}", outcome.accelerator),
+                    endpoint: String::new(),
                 });
             }
+            if !state.hashless_creates {
+                let hash = format!("hash-{}", state.create_calls.len());
+                if let Some(own) = state.own_on_create.take() {
+                    state.own_by_hash.insert(hash.clone(), own.endpoint.clone());
+                    state.sessions.push(own);
+                }
+                outcome.notebook_hash = Some(hash);
+            }
+            let appeared: Vec<LiveSession> = state.appear_on_create.drain(..).collect();
+            state.sessions.extend(appeared);
             Ok(outcome)
         })
     }
@@ -181,6 +219,29 @@ impl Colab for FakeColab {
             state.stopped.push(name.to_string());
             state.sessions.retain(|session| session.name != name);
             Ok(StopOutcome { ok: true, session: name.to_string(), output: "stopped".to_string() })
+        })
+    }
+
+    fn release_own_assignment(&self, outcome: &CreateOutcome) -> ReleaseOutcome {
+        self.with(|state| {
+            let Some(hash) = &outcome.notebook_hash else {
+                return ReleaseOutcome::Failed { output: "the request carried no notebook hash".to_string() };
+            };
+            let Some(endpoint) = state.own_by_hash.get(hash).cloned() else {
+                return ReleaseOutcome::NoAssignment;
+            };
+            let Some(session) = state.sessions.iter().find(|session| session.endpoint == endpoint).cloned() else {
+                return ReleaseOutcome::NoAssignment;
+            };
+            if !session.is_orphan() {
+                return ReleaseOutcome::Named { endpoint, session: session.name };
+            }
+            if state.release_fails {
+                return ReleaseOutcome::Failed { output: "unassign failed".to_string() };
+            }
+            state.released.push(endpoint.clone());
+            state.sessions.retain(|session| session.endpoint != endpoint);
+            ReleaseOutcome::Released { endpoint }
         })
     }
 

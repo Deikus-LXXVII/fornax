@@ -342,7 +342,7 @@ impl Engine {
         let mut webhooks_sent = 0usize;
 
         if sessions_ok {
-            for session in &live_active {
+            for session in live_active.iter().filter(|session| !session.is_orphan()) {
                 let session_jobs = jobs_by_session.get(&session.name).cloned().unwrap_or_default();
                 let due = !session_jobs.is_empty()
                     || state
@@ -1047,21 +1047,29 @@ impl Engine {
 
     pub fn process_queue_at(&self, now: f64) -> ToolResult<usize> {
         let waits = self.store.due_waits(now)?;
+        let batch_started = Instant::now();
+        let clock = || now + batch_started.elapsed().as_secs() as f64;
         let mut processed = 0;
         for wait in waits {
             processed += 1;
-            if now >= wait.deadline_at {
-                self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), now)?;
+            let wait_now = clock();
+            if wait_now >= wait.deadline_at {
+                self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), wait_now)?;
                 continue;
             }
-            self.store.record_wait_attempt(&wait.wait_id, now)?;
-            match self.attempt_wait(&wait, now) {
-                Ok(Some(result)) => self.settle_wait(&wait, &result, now)?,
-                Ok(None) => {}
+            self.store.record_wait_attempt(&wait.wait_id, wait_now)?;
+            let attempted = self.attempt_wait(&wait, wait_now);
+            let settled_at = clock();
+            match attempted {
+                Ok(Some(result)) => self.settle_wait(&wait, &result, settled_at)?,
+                Ok(None) if settled_at >= wait.deadline_at => {
+                    self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), settled_at)?
+                }
+                Ok(None) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
                 Err(error) => self.settle_wait(
                     &wait,
                     &json!({"allocated": false, "error": error.to_string()}),
-                    now,
+                    settled_at,
                 )?,
             }
         }

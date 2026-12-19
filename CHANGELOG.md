@@ -1,3 +1,14 @@
+## Unreleased
+
+### Fixes
+
+- `colab new` now gets 300 seconds instead of 120. A slow L4 or G4 allocation could outlive the old limit: Fornax killed the CLI before it saved the session name, which left an unnamed (`?`) assignment that billed CU and blocked other waits until Colab's idle reaper removed it.
+- Fornax now chooses the notebook hash (`nbh`) that `colab new` sends with its assignment request. It runs the CLI through the Python interpreter of the `colab` launcher and pins that one UUID. After a timeout it asks Colab which assignment belongs to that hash, the same lookup `colab_cli` uses to reconcile an uncertain request. It asks four times over 45 seconds, each lookup limited to 20 seconds, and a network error on one lookup does not end the others. An assignment that already carries the requested session name is adopted as allocated, so a fallback tier never overwrites the name. One with another local name is kept. Otherwise Fornax releases it. Assignments made by anyone else, such as a browser notebook or another Fornax request, never match the hash and are never touched. When the launcher is not a Python script that runs `colab_cli`, `colab new` runs as before and nothing is released.
+- A timed-out `colab new` always writes one `capacity_events` row. Its note starts with `create_timed_out` and says what happened to the request's assignment (`orphan_released`, `no_assignment_for_request`, `assignment_named` or `orphan_release_failed`). The same line goes to stderr (`~/Library/Logs/fornax-daemon.log` under launchd).
+- `colab sessions` parsing reads the `Hardware:` column, so an endpoint that contains another tier's name or an accelerator Fornax does not know yet is classified correctly.
+- The daemon no longer runs telemetry probes (`colab exec -s ?`) on unnamed assignments. The `sessions` table stores each one under `?:<endpoint>`, so a new one gets its own `first_seen` instead of inheriting an old orphan's row, and two at once no longer collapse into one.
+- The queue clock now advances through a batch of due waits. A wait that allocates after slow attempts, its own or an earlier wait's in the same batch, arms its 420-second unclaimed auto-stop from the real time, and deadlines use the real time too. `poll_interval_sec` now counts from the end of an attempt, so a slow timed-out attempt is not retried at once. With the longer `colab new` limit, a fresh VM could otherwise be stopped right after it was allocated.
+
 ## 1.2.0
 
 ### Artifact delivery

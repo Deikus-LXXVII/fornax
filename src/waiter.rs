@@ -1,5 +1,5 @@
 use crate::capabilities::{validate_runtime_request, validate_session_name};
-use crate::colab::Colab;
+use crate::colab::{Colab, ReleaseOutcome};
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::store::{CapacityEvent, Store};
 use crate::util::{now_ts, random_unit, truncate_chars};
@@ -35,6 +35,7 @@ pub fn attempt_tier(
     let outcome = context.colab.create_session(context.session, tier, context.high_mem)?;
     let elapsed = context.elapsed();
 
+    let mut timeout_note = String::from("create_timed_out");
     if outcome.timed_out {
         let check = context.colab.list_sessions();
         if check.ok {
@@ -59,11 +60,38 @@ pub fn attempt_tier(
                 })));
             }
         }
+        let released = context.colab.release_own_assignment(&outcome);
+        if let ReleaseOutcome::Named { session, .. } = &released {
+            if session == context.session {
+                context.store.record_capacity_event(
+                    &CapacityEvent {
+                        accelerator: tier,
+                        success: true,
+                        capacity_limited: false,
+                        wait_sec: context.elapsed(),
+                        session_name: context.session,
+                        note: "allocated_after_timeout",
+                    },
+                    now_ts(),
+                )?;
+                return Ok(Some(json!({
+                    "allocated": true,
+                    "session": context.session,
+                    "accelerator": tier,
+                    "wait_sec": round1(context.elapsed()),
+                    "attempts": attempts,
+                })));
+            }
+        }
+        timeout_note = format!("create_timed_out; {}", released.note());
+        eprintln!("fornax create timed out session={} tier={tier}; {timeout_note}", context.session);
     }
 
-    if outcome.ok || outcome.capacity_limited {
+    if outcome.ok || outcome.capacity_limited || outcome.timed_out {
         let note = if outcome.ok {
             "allocated".to_string()
+        } else if outcome.timed_out {
+            timeout_note
         } else {
             truncate_chars(&outcome.output, 200)
         };
