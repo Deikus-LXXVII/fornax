@@ -332,15 +332,230 @@ fn t3_oauth_rejects_mismatched_state_without_exchanging_token() {
     let store = MemoryT3LoginStore::new(None);
     let callback_handle = Arc::new(Mutex::new(None));
     let callback_slot = callback_handle.clone();
-    let error = run_t3_login_with(&stub.origin, store.as_ref(), Duration::from_secs(5), 1000.0, &|url| {
+    let error = run_t3_login_with(&stub.origin, store.as_ref(), Duration::from_millis(200), 1000.0, &|url| {
         *callback_slot.lock().unwrap() = Some(spawn_loopback_callback(url, "code-123", Some("wrong-state")));
         Ok(())
     })
     .unwrap_err();
     assert_eq!(callback_handle.lock().unwrap().take().unwrap().join().unwrap(), 400);
-    assert!(error.contains("state mismatch"), "{error}");
+    assert!(error.contains("timed out"), "{error}");
     assert!(store.load().is_none());
     let _ = stub.finish();
+}
+
+fn spawn_raw_callback(redirect_uri: &str, query: &str) -> thread::JoinHandle<(u16, String)> {
+    let owned_redirect = redirect_uri.to_string();
+    let owned_query = query.to_string();
+    thread::spawn(move || {
+        let rest = owned_redirect.strip_prefix("http://").unwrap();
+        let (authority, path) = rest.split_once('/').unwrap();
+        let addr: std::net::SocketAddr = authority.parse().unwrap();
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let request = format!(
+            "GET /{path}?{owned_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        read_http_response(&mut stream)
+    })
+}
+
+struct FailingSaveStore;
+
+impl T3LoginStore for FailingSaveStore {
+    fn load(&self) -> Option<T3Login> {
+        None
+    }
+
+    fn save(&self, _login: &T3Login) -> Result<(), String> {
+        Err("keychain locked".to_string())
+    }
+}
+
+#[test]
+fn t3_oauth_ignores_wrong_state_error_and_waits_for_valid_callback() {
+    let origin_slot = Arc::new(Mutex::new(String::new()));
+    let origin_reader = origin_slot.clone();
+    let stub = StubHttpServer::start(3, move |req, _| {
+        let origin = origin_reader.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-authorization-server") => (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "registration_endpoint": format!("{origin}/oauth/mcp/register"),
+                    "authorization_endpoint": format!("{origin}/oauth/mcp/authorize"),
+                    "token_endpoint": format!("{origin}/oauth/mcp/token"),
+                })
+                .to_string(),
+            ),
+            ("POST", "/oauth/mcp/register") => {
+                (200, "application/json", vec![], json!({"client_id": "c-1"}).to_string())
+            }
+            ("POST", "/oauth/mcp/token") => (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "access_token": "tok-after-forged",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            ),
+            other => panic!("unexpected stub request: {other:?}"),
+        }
+    });
+    *origin_slot.lock().unwrap() = stub.origin.clone();
+
+    let store = MemoryT3LoginStore::new(None);
+    let callback_handle = Arc::new(Mutex::new(None));
+    let handle_slot = callback_handle.clone();
+    let outcome = run_t3_login_with(&stub.origin, store.as_ref(), Duration::from_secs(5), 1000.0, &|url| {
+        let query = parse_query(url.split_once('?').unwrap().1);
+        let redirect_uri = query["redirect_uri"].clone();
+        let valid_state = query["state"].clone();
+        *handle_slot.lock().unwrap() = Some(thread::spawn(move || {
+            let forged_status = spawn_raw_callback(&redirect_uri, "error=access_denied&state=wrong-state")
+                .join()
+                .unwrap()
+                .0;
+            let valid = spawn_raw_callback(&redirect_uri, &format!("code=real-code&state={valid_state}"))
+                .join()
+                .unwrap();
+            (forged_status, valid)
+        }));
+        Ok(())
+    })
+    .unwrap();
+    let (forged_status, (valid_status, valid_body)) = callback_handle.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(forged_status, 400);
+    assert_eq!(valid_status, 200);
+    assert!(valid_body.contains("login complete"), "{valid_body}");
+    assert_eq!(outcome.scope, "scope not reported");
+    let _ = stub.finish();
+}
+
+#[test]
+fn t3_oauth_shows_failure_page_on_exchange_or_save_error_and_rejects_cross_origin_metadata() {
+    let make_discovery = |origin: &str, token_origin: &str| {
+        json!({
+            "registration_endpoint": format!("{origin}/oauth/mcp/register"),
+            "authorization_endpoint": format!("{origin}/oauth/mcp/authorize"),
+            "token_endpoint": format!("{token_origin}/oauth/mcp/token"),
+        })
+        .to_string()
+    };
+
+    let cross_origin_slot = Arc::new(Mutex::new(String::new()));
+    let cross_reader = cross_origin_slot.clone();
+    let cross_stub = StubHttpServer::start(1, move |req, _| {
+        assert_eq!(req.path, "/.well-known/oauth-authorization-server");
+        let origin = cross_reader.lock().unwrap().clone();
+        (200, "application/json", vec![], make_discovery(&origin, "https://evil.example.test"))
+    });
+    *cross_origin_slot.lock().unwrap() = cross_stub.origin.clone();
+    let browser_opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let browser_flag = browser_opened.clone();
+    let cross_err = run_t3_login_with(
+        &cross_stub.origin,
+        MemoryT3LoginStore::new(None).as_ref(),
+        Duration::from_secs(5),
+        1000.0,
+        &|_| {
+            browser_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(cross_err.contains("origin"), "{cross_err}");
+    assert!(!browser_opened.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = cross_stub.finish();
+
+    let exchange_origin_slot = Arc::new(Mutex::new(String::new()));
+    let exchange_reader = exchange_origin_slot.clone();
+    let exchange_stub = StubHttpServer::start(3, move |req, _| {
+        let origin = exchange_reader.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-authorization-server") => {
+                (200, "application/json", vec![], make_discovery(&origin, &origin))
+            }
+            ("POST", "/oauth/mcp/register") => {
+                (200, "application/json", vec![], json!({"client_id": "c-1"}).to_string())
+            }
+            ("POST", "/oauth/mcp/token") => (500, "application/json", vec![], json!({"error": "boom"}).to_string()),
+            other => panic!("unexpected stub request: {other:?}"),
+        }
+    });
+    *exchange_origin_slot.lock().unwrap() = exchange_stub.origin.clone();
+    let handle_slot = Arc::new(Mutex::new(None));
+    let handle_writer = handle_slot.clone();
+    let exchange_err = run_t3_login_with(
+        &exchange_stub.origin,
+        MemoryT3LoginStore::new(None).as_ref(),
+        Duration::from_secs(5),
+        1000.0,
+        &|url| {
+            let query = parse_query(url.split_once('?').unwrap().1);
+            *handle_writer.lock().unwrap() = Some(spawn_raw_callback(
+                &query["redirect_uri"],
+                &format!("code=abc&state={}", query["state"]),
+            ));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(exchange_err.contains("token exchange"), "{exchange_err}");
+    let (status, body) = handle_slot.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(status, 502);
+    assert!(body.contains("login failed"), "{body}");
+    let _ = exchange_stub.finish();
+
+    let save_origin_slot = Arc::new(Mutex::new(String::new()));
+    let save_reader = save_origin_slot.clone();
+    let save_stub = StubHttpServer::start(3, move |req, _| {
+        let origin = save_reader.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-authorization-server") => {
+                (200, "application/json", vec![], make_discovery(&origin, &origin))
+            }
+            ("POST", "/oauth/mcp/register") => {
+                (200, "application/json", vec![], json!({"client_id": "c-1"}).to_string())
+            }
+            ("POST", "/oauth/mcp/token") => (
+                200,
+                "application/json",
+                vec![],
+                json!({"access_token": "tok-save-fail", "expires_in": 3600}).to_string(),
+            ),
+            other => panic!("unexpected stub request: {other:?}"),
+        }
+    });
+    *save_origin_slot.lock().unwrap() = save_stub.origin.clone();
+    let save_handle_slot = Arc::new(Mutex::new(None));
+    let save_handle_writer = save_handle_slot.clone();
+    let save_err = run_t3_login_with(
+        &save_stub.origin,
+        &FailingSaveStore,
+        Duration::from_secs(5),
+        1000.0,
+        &|url| {
+            let query = parse_query(url.split_once('?').unwrap().1);
+            *save_handle_writer.lock().unwrap() = Some(spawn_raw_callback(
+                &query["redirect_uri"],
+                &format!("code=abc&state={}", query["state"]),
+            ));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(save_err.contains("keychain locked"), "{save_err}");
+    let (status, body) = save_handle_slot.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(status, 502);
+    assert!(body.contains("login failed"), "{body}");
+    let _ = save_stub.finish();
 }
 
 #[test]

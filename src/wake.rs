@@ -422,6 +422,61 @@ pub trait ThreadWaker: Send + Sync {
     fn wake(&self, thread: &NotifyThread, message: &str) -> Result<Delivery, WakeError>;
 }
 
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "https" {
+        443
+    } else {
+        80
+    }
+}
+
+fn parse_authority_origin(scheme: &str, authority: &str) -> Result<(String, String, u16), String> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("URL has an invalid authority".to_string());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (inner, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "URL has an invalid IPv6 host".to_string())?;
+        let port = if after.is_empty() {
+            default_port(scheme)
+        } else if let Some(raw_port) = after.strip_prefix(':') {
+            raw_port.parse::<u16>().map_err(|_| "URL has an invalid port".to_string())?
+        } else {
+            return Err("URL has an invalid authority".to_string());
+        };
+        (inner.to_lowercase(), port)
+    } else if let Some((host, raw_port)) = authority.rsplit_once(':') {
+        let port = raw_port.parse::<u16>().map_err(|_| "URL has an invalid port".to_string())?;
+        (host.to_lowercase(), port)
+    } else {
+        (authority.to_lowercase(), default_port(scheme))
+    };
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    if scheme == "http" && !is_loopback_host(&host) {
+        return Err(format!("refusing plain http to non-loopback host {host}"));
+    }
+    Ok((scheme.to_string(), host, port))
+}
+
+fn split_origin_tuple(raw: &str) -> Result<(String, String, u16), String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "URL must start with http:// or https://".to_string())?;
+    let scheme = scheme.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("URL must start with http:// or https://".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("URL contains invalid characters".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    parse_authority_origin(&scheme, authority)
+}
+
 pub fn parse_t3_origin(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let (scheme, rest) = trimmed
@@ -434,45 +489,20 @@ pub fn parse_t3_origin(raw: &str) -> Result<String, String> {
     if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err("T3 origin must be scheme://host[:port] without path, query, or userinfo".to_string());
     }
-    let host = extract_host(rest).to_lowercase();
-    if host.is_empty() {
-        return Err("T3 origin has no host".to_string());
-    }
-    if scheme == "http" && !is_loopback_host(&host) {
-        return Err(format!("refusing plain http to non-loopback T3 host {host}"));
-    }
+    parse_authority_origin(&scheme, rest)?;
     Ok(format!("{scheme}://{rest}"))
 }
 
-fn parse_endpoint_url(raw: &str) -> Result<String, String> {
+fn parse_endpoint_url(raw: &str, expected_origin: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| "endpoint URL must start with http:// or https://".to_string())?;
-    let scheme = scheme.to_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err("endpoint URL must start with http:// or https://".to_string());
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err("endpoint URL has an invalid authority".to_string());
-    }
-    let host = extract_host(authority).to_lowercase();
-    if host.is_empty() {
-        return Err("endpoint URL has no host".to_string());
-    }
-    if scheme == "http" && !is_loopback_host(&host) {
-        return Err(format!("refusing plain http to non-loopback endpoint host {host}"));
+    let endpoint_origin = split_origin_tuple(trimmed)?;
+    let configured_origin = split_origin_tuple(expected_origin)?;
+    if endpoint_origin != configured_origin {
+        return Err(format!(
+            "OAuth endpoint origin does not match configured origin {expected_origin}"
+        ));
     }
     Ok(trimmed.to_string())
-}
-
-fn extract_host(authority: &str) -> &str {
-    if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
-    } else {
-        authority.rsplit_once(':').map_or(authority, |(host, _)| host)
-    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -837,7 +867,7 @@ fn discover_oauth(agent: &ureq::Agent, origin: &str) -> Result<OAuthMetadata, St
             .get(name)
             .and_then(Value::as_str)
             .ok_or_else(|| format!("OAuth discovery missing {name}"))?;
-        parse_endpoint_url(raw)
+        parse_endpoint_url(raw, origin)
     };
     Ok(OAuthMetadata {
         registration_endpoint: field("registration_endpoint")?,
@@ -871,7 +901,7 @@ fn register_client(agent: &ureq::Agent, registration_endpoint: &str, redirect_ur
 }
 
 fn respond_callback(stream: &mut TcpStream, status: u16, body: &str) {
-    let status_text = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" };
+    let status_text = crate::http::status_text(status);
     let content = format!(
         "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -880,7 +910,7 @@ fn respond_callback(stream: &mut TcpStream, status: u16, body: &str) {
     let _ = stream.flush();
 }
 
-fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Duration) -> Result<String, String> {
+fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Duration) -> Result<(String, TcpStream), String> {
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -897,14 +927,14 @@ fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Du
                     respond_callback(&mut stream, 404, "<p>Not found.</p>");
                     continue;
                 }
-                if let Some(error_code) = request.query.get("error").filter(|value| !value.is_empty()) {
-                    respond_callback(&mut stream, 400, "<p>Authorization failed. You can close this tab.</p>");
-                    return Err(format!("OAuth authorization denied: {}", scrub_secrets(error_code)));
-                }
                 let received_state = request.query.get("state").map(String::as_str).unwrap_or("");
                 if !constant_time_eq(received_state.as_bytes(), expected_state.as_bytes()) {
                     respond_callback(&mut stream, 400, "<p>Invalid state parameter.</p>");
-                    return Err("OAuth callback state mismatch".to_string());
+                    continue;
+                }
+                if let Some(error_code) = request.query.get("error").filter(|value| !value.is_empty()) {
+                    respond_callback(&mut stream, 400, "<p>Authorization failed. You can close this tab.</p>");
+                    return Err(format!("OAuth authorization denied: {}", scrub_secrets(error_code)));
                 }
                 let code = request
                     .query
@@ -916,8 +946,7 @@ fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Du
                     respond_callback(&mut stream, 400, "<p>Missing authorization code.</p>");
                     return Err("OAuth callback missing code".to_string());
                 };
-                respond_callback(&mut stream, 200, "<p>Fornax login complete. You can close this tab.</p>");
-                return Ok(code.to_string());
+                return Ok((code.to_string(), stream));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
@@ -966,7 +995,9 @@ fn exchange_code(
     let scope = parsed
         .get("scope")
         .and_then(Value::as_str)
-        .unwrap_or(T3_OAUTH_SCOPE)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("scope not reported")
         .to_string();
     Ok((access_token, expires_in, scope))
 }
@@ -1001,19 +1032,35 @@ pub fn run_t3_login_with(
     ]);
     let authorize_url = format!("{}{separator}{query}", metadata.authorization_endpoint);
     open_browser(&authorize_url)?;
-    let code = wait_for_oauth_code(&listener, &state, timeout)?;
-    let (access_token, expires_in, scope) = exchange_code(
-        &agent,
-        &metadata.token_endpoint,
-        &code,
-        &redirect_uri,
-        &client_id,
-        &verifier,
-        &resource,
-    )?;
-    let expires_at = now + expires_in;
-    store.save(&T3Login { origin, client_id, access_token, expires_at })?;
-    Ok(LoginOutcome { expires_at, scope })
+    let (code, mut callback_stream) = wait_for_oauth_code(&listener, &state, timeout)?;
+    let outcome = (|| -> Result<LoginOutcome, String> {
+        let (access_token, expires_in, scope) = exchange_code(
+            &agent,
+            &metadata.token_endpoint,
+            &code,
+            &redirect_uri,
+            &client_id,
+            &verifier,
+            &resource,
+        )?;
+        let expires_at = now + expires_in;
+        store.save(&T3Login { origin, client_id, access_token, expires_at })?;
+        Ok(LoginOutcome { expires_at, scope })
+    })();
+    match outcome {
+        Ok(outcome) => {
+            respond_callback(&mut callback_stream, 200, "<p>Fornax login complete. You can close this tab.</p>");
+            Ok(outcome)
+        }
+        Err(error) => {
+            respond_callback(
+                &mut callback_stream,
+                502,
+                "<p>Fornax login failed. Check the terminal and try again.</p>",
+            );
+            Err(error)
+        }
+    }
 }
 
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
@@ -1060,6 +1107,12 @@ mod tests {
         assert!(parse_t3_origin("https://t3.example.test").is_ok());
         assert!(parse_t3_origin("http://t3.example.test").is_err());
         assert!(parse_t3_origin("http://127.0.0.1:3773/mcp").is_err());
+        assert!(parse_endpoint_url("http://127.0.0.1:3773/oauth/mcp/token", "http://127.0.0.1:3773").is_ok());
+        assert!(parse_endpoint_url("https://t3.example.test:443/oauth/mcp/token", "https://t3.example.test").is_ok());
+        assert!(parse_endpoint_url("http://127.0.0.1:9999/oauth/mcp/token", "http://127.0.0.1:3773").is_err());
+        assert!(parse_endpoint_url("https://127.0.0.1:3773/oauth/mcp/token", "http://127.0.0.1:3773").is_err());
+        assert!(parse_endpoint_url("http://127.0.0.1:3773?redirect=evil", "http://127.0.0.1:3773").is_ok());
+        assert!(parse_endpoint_url("http://evil.test#http://127.0.0.1:3773", "http://127.0.0.1:3773").is_err());
     }
 
     #[test]
