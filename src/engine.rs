@@ -605,7 +605,16 @@ impl Engine {
         let _guard = self.notification_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.store.maintain_notifications(now)?;
         let mut outcome = DeliveryBatchOutcome::default();
-        for due in self.store.due_notifications(now)? {
+        let due_rows = self.store.due_notifications(now)?;
+        if due_rows.is_empty() {
+            return Ok(outcome);
+        }
+        let login = self.t3_login_store.load();
+        if login.as_ref().is_some_and(|item| self.is_login_rejected(item)) {
+            outcome.waiting_for_login = true;
+            return Ok(outcome);
+        }
+        for due in due_rows {
             let Some(row) = self.store.claim_notification(due.id)? else {
                 continue;
             };
