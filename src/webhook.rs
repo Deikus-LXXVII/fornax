@@ -1,5 +1,5 @@
 use crate::config::WEBHOOK_KEYCHAIN_SERVICE;
-use crate::util::run_process;
+use crate::util::keychain_secret;
 use serde_json::Value;
 use std::sync::Mutex;
 use std::thread;
@@ -7,20 +7,6 @@ use std::time::{Duration, Instant};
 
 pub trait Notifier: Send + Sync {
     fn notify(&self, payload: &Value) -> bool;
-}
-
-pub fn keychain_secret(service: &str) -> Option<String> {
-    let output = run_process(
-        "security",
-        &["find-generic-password".to_string(), "-s".to_string(), service.to_string(), "-w".to_string()],
-        None,
-        Duration::from_secs(5),
-    );
-    if output.code != Some(0) {
-        return None;
-    }
-    let secret = output.stdout.trim().to_string();
-    (!secret.is_empty()).then_some(secret)
 }
 
 pub fn resolve_webhook_url() -> Option<String> {

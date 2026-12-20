@@ -1,0 +1,1027 @@
+use crate::config::T3_LOGIN_KEYCHAIN_SERVICE;
+use crate::http::constant_time_eq;
+use crate::scrub::scrub_secrets;
+use crate::util::{iso_utc, keychain_secret, now_ts, random_hex, run_process, truncate_chars};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_T3_ORIGIN: &str = "http://127.0.0.1:3773";
+pub const T3_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const T3_OAUTH_SCOPE: &str = "orchestration:read orchestration:operate";
+pub const T3_EXPIRY_WARNING_SEC: f64 = 3.0 * 86_400.0;
+pub const T3_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const MCP_TIMEOUT: Duration = Duration::from_secs(15);
+const OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
+const KEYCHAIN_HIT_TTL: Duration = Duration::from_secs(60);
+const KEYCHAIN_MISS_TTL: Duration = Duration::from_secs(5);
+const MAX_THREAD_ID_LEN: usize = 200;
+const KEYCHAIN_ACCOUNT: &str = "fornax";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NotifyThread(String);
+
+impl NotifyThread {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_THREAD_ID_LEN {
+            return Err("T3 thread id must be 1..=200 characters matching ^[A-Za-z0-9:%._-]{1,200}$".to_string());
+        }
+        if !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'%' | b'.' | b'_' | b'-'))
+        {
+            return Err("T3 thread id contains unsupported characters".to_string());
+        }
+        Ok(NotifyThread(trimmed.to_string()))
+    }
+
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("T3CODE_THREAD_ID").ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        match NotifyThread::parse(&raw) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                eprintln!("fornax ignored invalid T3CODE_THREAD_ID: {error}");
+                None
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct T3Login {
+    pub origin: String,
+    pub client_id: String,
+    pub access_token: String,
+    pub expires_at: f64,
+}
+
+impl fmt::Debug for T3Login {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("T3Login")
+            .field("origin", &self.origin)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl T3Login {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "origin": self.origin,
+            "client_id": self.client_id,
+            "access_token": self.access_token,
+            "expires_at": self.expires_at,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let origin = parse_t3_origin(value.get("origin")?.as_str()?).ok()?;
+        let client_id = value.get("client_id")?.as_str()?.trim().to_string();
+        let access_token = value.get("access_token")?.as_str()?.to_string();
+        let expires_at = value.get("expires_at")?.as_f64().filter(|ts| ts.is_finite())?;
+        if client_id.is_empty() || access_token.is_empty() || has_control_chars(&client_id) || has_control_chars(&access_token) {
+            return None;
+        }
+        Some(T3Login { origin, client_id, access_token, expires_at })
+    }
+
+    pub fn mcp_url(&self) -> String {
+        format!("{}/mcp", self.origin.trim_end_matches('/'))
+    }
+}
+
+fn has_control_chars(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum T3LoginState {
+    Missing,
+    Expired { expired_at: f64 },
+    Valid { expires_at: f64, days_left: f64 },
+}
+
+impl T3LoginState {
+    pub fn from_login(login: Option<&T3Login>, now: f64) -> Self {
+        let Some(login) = login else {
+            return T3LoginState::Missing;
+        };
+        if login.expires_at <= now {
+            return T3LoginState::Expired { expired_at: login.expires_at };
+        }
+        let days_left = (((login.expires_at - now) / 86_400.0) * 10.0).round() / 10.0;
+        T3LoginState::Valid { expires_at: login.expires_at, days_left }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        matches!(self, T3LoginState::Valid { .. })
+    }
+
+    pub fn overview_value(&self) -> Value {
+        match self {
+            T3LoginState::Missing => json!("missing"),
+            T3LoginState::Expired { .. } => json!("expired"),
+            T3LoginState::Valid { days_left, .. } => json!(days_left),
+        }
+    }
+
+    pub fn attention_entry(&self) -> Option<Value> {
+        match self {
+            T3LoginState::Missing => Some(json!({
+                "why": "t3_login_missing",
+                "action": "run fornax t3-login",
+            })),
+            T3LoginState::Expired { .. } => Some(json!({
+                "why": "t3_login_expired",
+                "action": "run fornax t3-login",
+            })),
+            T3LoginState::Valid { expires_at: _, days_left } if *days_left <= 3.0 => Some(json!({
+                "why": "t3_login_expiring",
+                "days_left": days_left,
+                "action": "run fornax t3-login",
+            })),
+            T3LoginState::Valid { .. } => None,
+        }
+    }
+
+    pub fn status_json(&self) -> Value {
+        match self {
+            T3LoginState::Missing => json!({"state": "missing", "days_left": null}),
+            T3LoginState::Expired { expired_at } => json!({
+                "state": "expired",
+                "days_left": 0.0,
+                "expires_at": iso_utc(*expired_at),
+            }),
+            T3LoginState::Valid { expires_at, days_left } => json!({
+                "state": "valid",
+                "days_left": days_left,
+                "expires_at": iso_utc(*expires_at),
+            }),
+        }
+    }
+}
+
+pub trait T3LoginStore: Send + Sync {
+    fn load(&self) -> Option<T3Login>;
+    fn save(&self, login: &T3Login) -> Result<(), String>;
+    fn invalidate(&self) {}
+}
+
+struct CachedT3Login {
+    fetched_at: Instant,
+    login: Option<T3Login>,
+}
+
+pub struct KeychainT3LoginStore {
+    service: String,
+    cache: Mutex<Option<CachedT3Login>>,
+}
+
+impl KeychainT3LoginStore {
+    pub fn new() -> Self {
+        KeychainT3LoginStore {
+            service: T3_LOGIN_KEYCHAIN_SERVICE.to_string(),
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn read_uncached(service: &str) -> Option<T3Login> {
+        let raw = keychain_secret(service)?;
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        T3Login::from_json(&parsed)
+    }
+
+    fn escape_security_arg(value: &str) -> String {
+        let mut escaped = String::with_capacity(value.len() + 2);
+        escaped.push('"');
+        for ch in value.chars() {
+            if ch == '\\' || ch == '"' {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    }
+}
+
+impl Default for KeychainT3LoginStore {
+    fn default() -> Self {
+        KeychainT3LoginStore::new()
+    }
+}
+
+impl T3LoginStore for KeychainT3LoginStore {
+    fn load(&self) -> Option<T3Login> {
+        let mut slot = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = slot.as_ref() {
+            let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
+            if cached.fetched_at.elapsed() < ttl {
+                return cached.login.clone();
+            }
+        }
+        let login = KeychainT3LoginStore::read_uncached(&self.service);
+        *slot = Some(CachedT3Login { fetched_at: Instant::now(), login: login.clone() });
+        login
+    }
+
+    fn save(&self, login: &T3Login) -> Result<(), String> {
+        if has_control_chars(&login.origin) || has_control_chars(&login.client_id) || has_control_chars(&login.access_token) {
+            return Err("refusing to store T3 login containing control characters".to_string());
+        }
+        let encoded = login.to_json().to_string();
+        let command = format!(
+            "add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {} -w {}\n",
+            Self::escape_security_arg(&self.service),
+            Self::escape_security_arg(&encoded)
+        );
+        let output = run_process("security", &["-i".to_string()], Some(&command), Duration::from_secs(5));
+        if output.spawn_failed || output.timed_out || output.code != Some(0) || output.stderr.to_lowercase().contains("error") {
+            return Err("failed to save T3 login to Keychain".to_string());
+        }
+        let mut slot = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
+        Ok(())
+    }
+
+    fn invalidate(&self) {
+        let mut slot = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryT3LoginStore {
+    slot: Mutex<Option<T3Login>>,
+}
+
+impl MemoryT3LoginStore {
+    pub fn new(login: Option<T3Login>) -> Arc<Self> {
+        Arc::new(MemoryT3LoginStore { slot: Mutex::new(login) })
+    }
+
+    pub fn set(&self, login: Option<T3Login>) {
+        *self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = login;
+    }
+}
+
+impl T3LoginStore for MemoryT3LoginStore {
+    fn load(&self) -> Option<T3Login> {
+        self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    fn save(&self, login: &T3Login) -> Result<(), String> {
+        self.set(Some(login.clone()));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Started,
+    Steered,
+    Queued,
+}
+
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Delivery::Started => "started",
+            Delivery::Steered => "steered",
+            Delivery::Queued => "queued",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeError {
+    LoginMissing,
+    LoginExpired,
+    Unauthorized,
+    ToolFailed(String, String),
+    Unreachable(String),
+}
+
+impl WakeError {
+    pub fn summary(&self) -> String {
+        match self {
+            WakeError::LoginMissing => "login_missing: run fornax t3-login".to_string(),
+            WakeError::LoginExpired => "login_expired: run fornax t3-login".to_string(),
+            WakeError::Unauthorized => "unauthorized: T3 rejected the login token; run fornax t3-login".to_string(),
+            WakeError::ToolFailed(code, message) => truncate_chars(&scrub_secrets(&format!("{code}: {message}")), 400),
+            WakeError::Unreachable(detail) => truncate_chars(&scrub_secrets(&format!("unreachable: {detail}")), 400),
+        }
+    }
+}
+
+pub trait ThreadWaker: Send + Sync {
+    fn wake(&self, thread: &NotifyThread, message: &str) -> Result<Delivery, WakeError>;
+}
+
+pub fn parse_t3_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "T3 origin must start with http:// or https://".to_string())?;
+    let scheme = scheme.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("T3 origin must start with http:// or https://".to_string());
+    }
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("T3 origin must be scheme://host[:port] without path, query, or userinfo".to_string());
+    }
+    let host = extract_host(rest).to_lowercase();
+    if host.is_empty() {
+        return Err("T3 origin has no host".to_string());
+    }
+    if scheme == "http" && !is_loopback_host(&host) {
+        return Err(format!("refusing plain http to non-loopback T3 host {host}"));
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+fn parse_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "endpoint URL must start with http:// or https://".to_string())?;
+    let scheme = scheme.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("endpoint URL must start with http:// or https://".to_string());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || trimmed.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("endpoint URL has an invalid authority".to_string());
+    }
+    let host = extract_host(authority).to_lowercase();
+    if host.is_empty() {
+        return Err("endpoint URL has no host".to_string());
+    }
+    if scheme == "http" && !is_loopback_host(&host) {
+        return Err(format!("refusing plain http to non-loopback endpoint host {host}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_host(authority: &str) -> &str {
+    if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(host, _)| host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(timeout)
+        .build()
+}
+
+pub fn parse_mcp_body(content_type: &str, body: &str, expected_id: Option<i64>) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("empty MCP response body".to_string());
+    }
+    let is_sse = content_type.to_lowercase().contains("text/event-stream")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("event:");
+    if !is_sse {
+        return serde_json::from_str::<Value>(trimmed).map_err(|_| "MCP server returned invalid JSON".to_string());
+    }
+    let mut normalized = trimmed.replace("\r\n", "\n");
+    normalized.push_str("\n\n");
+    let mut matched = None;
+    let mut fallback = None;
+    for block in normalized.split("\n\n") {
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                data_lines.push(value);
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let joined = data_lines.join("\n");
+        let payload_text = joined.trim();
+        if payload_text.is_empty() || payload_text == "[DONE]" {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(payload_text) {
+            if expected_id.is_some() && parsed.get("id").and_then(Value::as_i64) == expected_id {
+                matched = Some(parsed);
+            } else if parsed.get("result").is_some() || parsed.get("error").is_some() {
+                fallback = Some(parsed);
+            }
+        }
+    }
+    matched
+        .or(fallback)
+        .ok_or_else(|| "MCP SSE stream contained no JSON-RPC response".to_string())
+}
+
+fn extract_tool_error(payload: &Value) -> (String, String) {
+    let candidate = payload
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+        .cloned()
+        .or_else(|| {
+            payload
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        });
+    if let Some(structured) = candidate {
+        let code = structured
+            .get("code")
+            .or_else(|| structured.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("tool_error")
+            .to_string();
+        let message = structured
+            .get("message")
+            .or_else(|| structured.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| structured.to_string());
+        return (code, scrub_secrets(&message));
+    }
+    let raw_text = payload
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool call failed");
+    let code = if raw_text.contains("runtime_mode_escalation_denied") {
+        "runtime_mode_escalation_denied"
+    } else {
+        "tool_error"
+    };
+    (code.to_string(), scrub_secrets(raw_text))
+}
+
+fn parse_delivery_disposition(result: &Value) -> Delivery {
+    let candidate = result
+        .get("structuredContent")
+        .filter(|value| value.is_object())
+        .cloned()
+        .or_else(|| {
+            result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        });
+    if let Some(object) = candidate.as_ref().and_then(Value::as_object) {
+        for key in ["delivery", "disposition", "outcome", "action", "mode", "status"] {
+            let Some(raw) = object.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            match raw.to_lowercase().as_str() {
+                "started" | "start" | "turn_started" => return Delivery::Started,
+                "steered" | "steer" => return Delivery::Steered,
+                "queued" | "queue" => return Delivery::Queued,
+                _ => {}
+            }
+        }
+    }
+    Delivery::Queued
+}
+
+fn rpc_error_to_wake_error(error: &Value) -> WakeError {
+    let raw_code = error
+        .get("data")
+        .and_then(|data| data.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| error.get("code").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| error.get("code").and_then(Value::as_i64).map(|code| code.to_string()))
+        .unwrap_or_else(|| "rpc_error".to_string());
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("JSON-RPC error");
+    let code = if message.contains("runtime_mode_escalation_denied") {
+        "runtime_mode_escalation_denied".to_string()
+    } else {
+        raw_code
+    };
+    WakeError::ToolFailed(code, scrub_secrets(message))
+}
+
+pub struct T3McpWaker {
+    store: Arc<dyn T3LoginStore>,
+    clock: Arc<dyn Fn() -> f64 + Send + Sync>,
+}
+
+impl T3McpWaker {
+    pub fn new(store: Arc<dyn T3LoginStore>) -> Self {
+        T3McpWaker {
+            store,
+            clock: Arc::new(now_ts),
+        }
+    }
+
+    pub fn with_clock(store: Arc<dyn T3LoginStore>, clock: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
+        T3McpWaker { store, clock }
+    }
+
+    fn post_rpc(
+        &self,
+        agent: &ureq::Agent,
+        mcp_url: &str,
+        access_token: &str,
+        session_id: Option<&str>,
+        body: &Value,
+    ) -> Result<(Option<String>, String, String), WakeError> {
+        let mut request = agent
+            .post(mcp_url)
+            .set("Authorization", &format!("Bearer {access_token}"))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream")
+            .set("mcp-protocol-version", T3_MCP_PROTOCOL_VERSION);
+        if let Some(session_id) = session_id {
+            request = request.set("mcp-session-id", session_id);
+        }
+        match request.send_string(&body.to_string()) {
+            Ok(response) => {
+                let status = response.status();
+                if status >= 300 {
+                    return Err(WakeError::Unreachable(format!("unexpected HTTP {status} redirect from T3 MCP")));
+                }
+                let next_session = response.header("mcp-session-id").map(str::to_string);
+                let content_type = response.header("content-type").unwrap_or("").to_string();
+                let text = response
+                    .into_string()
+                    .map_err(|error| WakeError::Unreachable(scrub_secrets(&error.to_string())))?;
+                Ok((next_session, content_type, text))
+            }
+            Err(ureq::Error::Status(401, _)) => {
+                self.store.invalidate();
+                Err(WakeError::Unauthorized)
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                let body = response.into_string().unwrap_or_default();
+                let clean = scrub_secrets(&truncate_chars(&body, 300));
+                if status >= 500 {
+                    Err(WakeError::Unreachable(format!("HTTP {status}: {clean}")))
+                } else {
+                    let code = if clean.contains("runtime_mode_escalation_denied") {
+                        "runtime_mode_escalation_denied".to_string()
+                    } else {
+                        format!("http_{status}")
+                    };
+                    Err(WakeError::ToolFailed(code, clean))
+                }
+            }
+            Err(error) => Err(WakeError::Unreachable(scrub_secrets(&error.to_string()))),
+        }
+    }
+}
+
+impl ThreadWaker for T3McpWaker {
+    fn wake(&self, thread: &NotifyThread, message: &str) -> Result<Delivery, WakeError> {
+        let login = self.store.load().ok_or(WakeError::LoginMissing)?;
+        if login.expires_at <= (self.clock)() {
+            return Err(WakeError::LoginExpired);
+        }
+        let origin = parse_t3_origin(&login.origin).map_err(WakeError::Unreachable)?;
+        let mcp_url = format!("{origin}/mcp");
+        let agent = http_agent(MCP_TIMEOUT);
+
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": T3_MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "fornax", "version": env!("CARGO_PKG_VERSION")},
+            },
+        });
+        let (session_id, init_type, init_text) = self.post_rpc(&agent, &mcp_url, &login.access_token, None, &init_body)?;
+        let init_json = parse_mcp_body(&init_type, &init_text, Some(1)).map_err(WakeError::Unreachable)?;
+        if let Some(error) = init_json.get("error") {
+            return Err(rpc_error_to_wake_error(error));
+        }
+
+        let initialized_body = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let _ = self.post_rpc(&agent, &mcp_url, &login.access_token, session_id.as_deref(), &initialized_body)?;
+
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "t3_thread_send",
+                "arguments": {
+                    "threadId": thread.as_str(),
+                    "message": message,
+                    "mode": "auto",
+                },
+            },
+        });
+        let (_, call_type, call_text) =
+            self.post_rpc(&agent, &mcp_url, &login.access_token, session_id.as_deref(), &call_body)?;
+        let call_json = parse_mcp_body(&call_type, &call_text, Some(2)).map_err(WakeError::Unreachable)?;
+        if let Some(error) = call_json.get("error") {
+            return Err(rpc_error_to_wake_error(error));
+        }
+        let result = call_json.get("result").unwrap_or(&Value::Null);
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            let (code, detail) = extract_tool_error(result);
+            return Err(WakeError::ToolFailed(code, detail));
+        }
+        Ok(parse_delivery_disposition(result))
+    }
+}
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let third = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (first << 16) | (second << 8) | third;
+        output.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+        output.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            output.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            output.push(char::from(TABLE[(triple & 0x3f) as usize]));
+        }
+    }
+    output
+}
+
+fn random_bytes(count: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; count];
+    if fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).is_ok() {
+        return bytes;
+    }
+    let hex = random_hex(count);
+    (0..count)
+        .filter_map(|index| u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok())
+        .collect()
+}
+
+pub fn pkce_pair() -> (String, String) {
+    let verifier = base64url_encode(&random_bytes(32));
+    let challenge = pkce_challenge(&verifier);
+    (verifier, challenge)
+}
+
+pub fn pkce_challenge(verifier: &str) -> String {
+    base64url_encode(&Sha256::digest(verifier.as_bytes()))
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn encode_form_pairs(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode_query_component(key), encode_query_component(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuthMetadata {
+    pub registration_endpoint: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginOutcome {
+    pub expires_at: f64,
+    pub scope: String,
+}
+
+fn discover_oauth(agent: &ureq::Agent, origin: &str) -> Result<OAuthMetadata, String> {
+    let url = format!("{origin}/.well-known/oauth-authorization-server");
+    let response = agent
+        .get(&url)
+        .call()
+        .map_err(|error| format!("OAuth discovery failed: {}", scrub_secrets(&error.to_string())))?;
+    let body = response.into_string().map_err(|error| scrub_secrets(&error.to_string()))?;
+    let parsed: Value = serde_json::from_str(&body).map_err(|_| "OAuth discovery returned invalid JSON".to_string())?;
+    let field = |name: &str| -> Result<String, String> {
+        let raw = parsed
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("OAuth discovery missing {name}"))?;
+        parse_endpoint_url(raw)
+    };
+    Ok(OAuthMetadata {
+        registration_endpoint: field("registration_endpoint")?,
+        authorization_endpoint: field("authorization_endpoint")?,
+        token_endpoint: field("token_endpoint")?,
+    })
+}
+
+fn register_client(agent: &ureq::Agent, registration_endpoint: &str, redirect_uri: &str) -> Result<String, String> {
+    let payload = json!({
+        "client_name": "fornax",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    let response = agent
+        .post(registration_endpoint)
+        .set("Content-Type", "application/json")
+        .send_string(&payload.to_string())
+        .map_err(|error| format!("OAuth client registration failed: {}", scrub_secrets(&error.to_string())))?;
+    let body = response.into_string().map_err(|error| scrub_secrets(&error.to_string()))?;
+    let parsed: Value = serde_json::from_str(&body).map_err(|_| "OAuth registration returned invalid JSON".to_string())?;
+    let client_id = parsed
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "OAuth registration response missing client_id".to_string())?;
+    Ok(client_id.to_string())
+}
+
+fn respond_callback(stream: &mut TcpStream, status: u16, body: &str) {
+    let status_text = if status == 200 { "OK" } else if status == 404 { "Not Found" } else { "Bad Request" };
+    let content = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(content.as_bytes());
+    let _ = stream.flush();
+}
+
+fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Duration) -> Result<String, String> {
+    listener.set_nonblocking(true).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let request = match crate::http::read_request(&mut stream) {
+                    Ok(request) => request,
+                    Err(_) => continue,
+                };
+                if request.path != "/callback" {
+                    respond_callback(&mut stream, 404, "<p>Not found.</p>");
+                    continue;
+                }
+                if let Some(error_code) = request.query.get("error").filter(|value| !value.is_empty()) {
+                    respond_callback(&mut stream, 400, "<p>Authorization failed. You can close this tab.</p>");
+                    return Err(format!("OAuth authorization denied: {}", scrub_secrets(error_code)));
+                }
+                let received_state = request.query.get("state").map(String::as_str).unwrap_or("");
+                if !constant_time_eq(received_state.as_bytes(), expected_state.as_bytes()) {
+                    respond_callback(&mut stream, 400, "<p>Invalid state parameter.</p>");
+                    return Err("OAuth callback state mismatch".to_string());
+                }
+                let code = request
+                    .query
+                    .get("code")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(code) = code else {
+                    respond_callback(&mut stream, 400, "<p>Missing authorization code.</p>");
+                    return Err("OAuth callback missing code".to_string());
+                };
+                respond_callback(&mut stream, 200, "<p>Fornax login complete. You can close this tab.</p>");
+                return Ok(code.to_string());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(format!("callback listener error: {error}")),
+        }
+    }
+    Err("timed out waiting for OAuth callback".to_string())
+}
+
+fn exchange_code(
+    agent: &ureq::Agent,
+    token_endpoint: &str,
+    code: &str,
+    redirect_uri: &str,
+    client_id: &str,
+    code_verifier: &str,
+    resource: &str,
+) -> Result<(String, f64, String), String> {
+    let body = encode_form_pairs(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client_id),
+        ("code_verifier", code_verifier),
+        ("resource", resource),
+    ]);
+    let response = agent
+        .post(token_endpoint)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(&body)
+        .map_err(|error| format!("OAuth token exchange failed: {}", scrub_secrets(&error.to_string())))?;
+    let text = response.into_string().map_err(|error| scrub_secrets(&error.to_string()))?;
+    let parsed: Value = serde_json::from_str(&text).map_err(|_| "OAuth token endpoint returned invalid JSON".to_string())?;
+    let access_token = parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "OAuth token response missing access_token".to_string())?
+        .to_string();
+    let expires_in = parsed
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| "OAuth token response missing valid expires_in".to_string())?;
+    let scope = parsed
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or(T3_OAUTH_SCOPE)
+        .to_string();
+    Ok((access_token, expires_in, scope))
+}
+
+pub fn run_t3_login_with(
+    raw_origin: &str,
+    store: &dyn T3LoginStore,
+    timeout: Duration,
+    now: f64,
+    open_browser: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<LoginOutcome, String> {
+    let origin = parse_t3_origin(raw_origin)?;
+    let resource = format!("{origin}/mcp");
+    let agent = http_agent(OAUTH_TIMEOUT);
+    let metadata = discover_oauth(&agent, &origin)?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("cannot bind loopback callback: {error}"))?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let client_id = register_client(&agent, &metadata.registration_endpoint, &redirect_uri)?;
+    let (verifier, challenge) = pkce_pair();
+    let state = random_hex(32);
+    let separator = if metadata.authorization_endpoint.contains('?') { "&" } else { "?" };
+    let query = encode_form_pairs(&[
+        ("response_type", "code"),
+        ("client_id", &client_id),
+        ("redirect_uri", &redirect_uri),
+        ("scope", T3_OAUTH_SCOPE),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("state", &state),
+        ("resource", &resource),
+    ]);
+    let authorize_url = format!("{}{separator}{query}", metadata.authorization_endpoint);
+    open_browser(&authorize_url)?;
+    let code = wait_for_oauth_code(&listener, &state, timeout)?;
+    let (access_token, expires_in, scope) = exchange_code(
+        &agent,
+        &metadata.token_endpoint,
+        &code,
+        &redirect_uri,
+        &client_id,
+        &verifier,
+        &resource,
+    )?;
+    let expires_at = now + expires_in;
+    store.save(&T3Login { origin, client_id, access_token, expires_at })?;
+    Ok(LoginOutcome { expires_at, scope })
+}
+
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to launch browser with open: {error}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_thread_validates_pattern_and_length() {
+        assert!(NotifyThread::parse("thread-1:abc_2.3%4").is_ok());
+        assert!(NotifyThread::parse(&"a".repeat(200)).is_ok());
+        assert!(NotifyThread::parse("").is_err());
+        assert!(NotifyThread::parse("   ").is_err());
+        assert!(NotifyThread::parse(&"a".repeat(201)).is_err());
+        assert!(NotifyThread::parse("bad thread").is_err());
+        assert!(NotifyThread::parse("bad/thread").is_err());
+        assert!(NotifyThread::parse("bad\nthread").is_err());
+    }
+
+    #[test]
+    fn t3_login_debug_redacts_token_and_validates_origin() {
+        let login = T3Login {
+            origin: "http://127.0.0.1:3773".to_string(),
+            client_id: "client-1".to_string(),
+            access_token: "secret-access-token-value".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let debug = format!("{login:?}");
+        assert!(!debug.contains("secret-access-token-value"));
+        assert!(debug.contains("[REDACTED]"));
+        assert_eq!(T3Login::from_json(&login.to_json()).unwrap().access_token, "secret-access-token-value");
+        assert!(parse_t3_origin("http://127.0.0.1:3773").is_ok());
+        assert!(parse_t3_origin("http://localhost:3773/").is_ok());
+        assert!(parse_t3_origin("https://t3.example.test").is_ok());
+        assert!(parse_t3_origin("http://t3.example.test").is_err());
+        assert!(parse_t3_origin("http://127.0.0.1:3773/mcp").is_err());
+    }
+
+    #[test]
+    fn login_state_reports_missing_expired_expiring_and_valid() {
+        let missing = T3LoginState::from_login(None, 1000.0);
+        assert_eq!(missing.overview_value(), json!("missing"));
+        assert_eq!(missing.attention_entry().unwrap()["why"], "t3_login_missing");
+
+        let expired = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c".to_string(),
+            access_token: "tok".to_string(),
+            expires_at: 1000.0,
+        };
+        let state = T3LoginState::from_login(Some(&expired), 1000.0);
+        assert_eq!(state.overview_value(), json!("expired"));
+        assert_eq!(state.attention_entry().unwrap()["why"], "t3_login_expired");
+
+        let expiring = T3Login { expires_at: 1000.0 + 3.0 * 86_400.0, ..expired.clone() };
+        let state = T3LoginState::from_login(Some(&expiring), 1000.0);
+        assert_eq!(state.overview_value(), json!(3.0));
+        assert_eq!(state.attention_entry().unwrap()["why"], "t3_login_expiring");
+        assert!(state.attention_entry().unwrap()["action"].as_str().unwrap().contains("fornax t3-login"));
+
+        let healthy = T3Login { expires_at: 1000.0 + 3.1 * 86_400.0, ..expired };
+        let state = T3LoginState::from_login(Some(&healthy), 1000.0);
+        assert_eq!(state.overview_value(), json!(3.1));
+        assert!(state.attention_entry().is_none());
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(pkce_challenge(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn parse_mcp_body_handles_json_and_sse() {
+        let json_body = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"delivery\":\"steered\"}"}]}}"#;
+        let parsed = parse_mcp_body("application/json", json_body, Some(2)).unwrap();
+        assert_eq!(parse_delivery_disposition(&parsed["result"]), Delivery::Steered);
+
+        let sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"delivery\\\":\\\"started\\\"}\"}]}}\n\n";
+        let parsed = parse_mcp_body("text/event-stream", sse_body, Some(2)).unwrap();
+        assert_eq!(parse_delivery_disposition(&parsed["result"]), Delivery::Started);
+    }
+
+    #[test]
+    fn security_arg_escaping_handles_quotes_and_backslashes() {
+        assert_eq!(KeychainT3LoginStore::escape_security_arg(r#"{"a":"b\c"}"#), r#""{\"a\":\"b\\c\"}""#);
+    }
+}
