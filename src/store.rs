@@ -1752,7 +1752,8 @@ impl Store {
             params![now, now - NOTIFICATION_EXPIRY_SEC],
         )?;
         let pruned = tx.execute(
-            "delete from agent_notifications where delivered_at is not null and delivered_at < ?1",
+            "delete from agent_notifications
+             where (delivered_at is not null and delivered_at < ?1) or (expired_at is not null and expired_at < ?1)",
             [now - NOTIFICATION_RETENTION_SEC],
         )?;
         tx.commit()?;

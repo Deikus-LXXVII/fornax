@@ -1403,7 +1403,7 @@ fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() 
 }
 
 #[test]
-fn outbox_expires_undelivered_after_24h_and_prunes_delivered_after_7d() {
+fn outbox_expires_undelivered_after_24h_and_prunes_delivered_and_expired_after_7d() {
     let h = harness(vec![]);
     let base = 1_000_000.0;
     let stale_undelivered = h
@@ -1475,4 +1475,14 @@ fn outbox_expires_undelivered_after_24h_and_prunes_delivered_after_7d() {
     assert!(!after_prune.iter().any(|row| row.id == old_delivered.id));
     assert!(after_prune.iter().any(|row| row.id == recent_delivered.id));
     assert!(after_prune.iter().any(|row| row.id == stale_undelivered.id));
+
+    let stale_expired_at = after_prune.iter().find(|row| row.id == stale_undelivered.id).unwrap().expired_at.unwrap();
+    assert_eq!(stale_expired_at, check_at);
+    h.engine.deliver_due_notifications(stale_expired_at + 7.0 * 86_400.0).unwrap();
+    assert!(h.engine.store.list_notifications().unwrap().iter().any(|row| row.id == stale_undelivered.id));
+
+    h.engine.deliver_due_notifications(stale_expired_at + 7.0 * 86_400.0 + 1.0).unwrap();
+    let after_expired_prune = h.engine.store.list_notifications().unwrap();
+    assert!(!after_expired_prune.iter().any(|row| row.id == stale_undelivered.id));
+    assert!(!after_expired_prune.iter().any(|row| row.id == recent_delivered.id));
 }
