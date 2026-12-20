@@ -1499,6 +1499,28 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
 }
 
 #[test]
+fn claim_abandoned_by_a_panicking_sender_no_longer_forces_a_followup() {
+    let store = Store::open_in_memory().unwrap();
+    let allocated = json!({"event": "gpu_allocated", "wait_id": "w-claim", "status": "allocated"});
+    let first = store
+        .enqueue_event_notification(TEST_THREAD_ID, EventKind::GpuAllocated, Some("w-claim"), None, &allocated, 40.0, 40.0)
+        .unwrap();
+
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _claim = store.claim_notification(first.id).unwrap().expect("row is due");
+        panic!("sender crashed between claim and release");
+    }));
+    assert!(crashed.is_err());
+
+    let launched = json!({"event": "gpu_allocated", "wait_id": "w-claim", "status": "allocated", "job_id": "j-claim"});
+    let updated = store
+        .update_or_followup_wait_notification(first.id, TEST_THREAD_ID, EventKind::GpuAllocated, "w-claim", &launched, 50.0)
+        .unwrap();
+    assert_eq!(updated.id, first.id);
+    assert_eq!(store.list_notifications().unwrap().len(), 1);
+}
+
+#[test]
 fn superseded_row_whose_send_fails_is_never_sent_again() {
     let refused_login = valid_test_login(fornax::util::now_ts(), 30.0);
     let failures = [
