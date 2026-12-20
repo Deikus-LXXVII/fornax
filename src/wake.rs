@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ const MCP_TIMEOUT: Duration = Duration::from_secs(15);
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const KEYCHAIN_HIT_TTL: Duration = Duration::from_secs(60);
 const KEYCHAIN_MISS_TTL: Duration = Duration::from_secs(5);
+const KEYCHAIN_SECURITY_TIMEOUT: Duration = Duration::from_secs(5);
+const KEYCHAIN_REFRESH_WAIT: Duration = Duration::from_secs(10);
 const MAX_THREAD_ID_LEN: usize = 200;
 const KEYCHAIN_ACCOUNT: &str = "fornax";
 
@@ -209,20 +211,28 @@ struct CachedT3Login {
     login: Option<T3Login>,
 }
 
+#[derive(Default)]
 struct KeychainCacheState {
     entry: Option<CachedT3Login>,
-    generation: u64,
+    saves: u64,
+    invalidations: u64,
     refreshing: bool,
+    completed_refreshes: u64,
+    last_refresh: Option<T3Login>,
+    waiters: usize,
 }
 
 struct RefreshGuard<'a> {
-    cache: &'a Mutex<KeychainCacheState>,
+    store: &'a KeychainT3LoginStore,
+    finished: bool,
 }
 
 impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.refreshing = false;
+        if !self.finished {
+            self.store.cache_state().refreshing = false;
+            self.store.refreshed.notify_all();
+        }
     }
 }
 
@@ -231,6 +241,7 @@ type SecurityRunner = Arc<dyn Fn(&[String], Option<&str>, Duration) -> crate::ut
 pub struct KeychainT3LoginStore {
     service: String,
     cache: Mutex<KeychainCacheState>,
+    refreshed: Condvar,
     runner: SecurityRunner,
 }
 
@@ -238,7 +249,8 @@ impl KeychainT3LoginStore {
     pub fn new() -> Self {
         KeychainT3LoginStore {
             service: T3_LOGIN_KEYCHAIN_SERVICE.to_string(),
-            cache: Mutex::new(KeychainCacheState { entry: None, generation: 0, refreshing: false }),
+            cache: Mutex::new(KeychainCacheState::default()),
+            refreshed: Condvar::new(),
             runner: Arc::new(|args, stdin_text, timeout| run_process("security", args, stdin_text, timeout)),
         }
     }
@@ -247,7 +259,8 @@ impl KeychainT3LoginStore {
     fn with_runner(service: &str, runner: SecurityRunner) -> Self {
         KeychainT3LoginStore {
             service: service.to_string(),
-            cache: Mutex::new(KeychainCacheState { entry: None, generation: 0, refreshing: false }),
+            cache: Mutex::new(KeychainCacheState::default()),
+            refreshed: Condvar::new(),
             runner,
         }
     }
@@ -256,7 +269,7 @@ impl KeychainT3LoginStore {
         let output = runner(
             &["find-generic-password".to_string(), "-s".to_string(), service.to_string(), "-w".to_string()],
             None,
-            Duration::from_secs(5),
+            KEYCHAIN_SECURITY_TIMEOUT,
         );
         if output.spawn_failed || output.timed_out || output.code != Some(0) {
             return None;
@@ -267,6 +280,32 @@ impl KeychainT3LoginStore {
         }
         let parsed: Value = serde_json::from_str(raw).ok()?;
         T3Login::from_json(&parsed)
+    }
+
+    fn cache_state(&self) -> std::sync::MutexGuard<'_, KeychainCacheState> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait_for_refresh(&self, mut state: std::sync::MutexGuard<'_, KeychainCacheState>) -> Option<T3Login> {
+        let awaited = state.completed_refreshes;
+        state.waiters += 1;
+        let (mut state, _) = self
+            .refreshed
+            .wait_timeout_while(state, KEYCHAIN_REFRESH_WAIT, |pending| {
+                pending.refreshing && pending.completed_refreshes == awaited
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.waiters -= 1;
+        if state.completed_refreshes != awaited {
+            state.last_refresh.clone()
+        } else {
+            state.entry.as_ref().and_then(|cached| cached.login.clone())
+        }
+    }
+
+    #[cfg(test)]
+    fn refresh_waiters(&self) -> usize {
+        self.cache_state().waiters
     }
 
     pub fn read_uncached(service: &str) -> Option<T3Login> {
@@ -297,29 +336,37 @@ impl Default for KeychainT3LoginStore {
 
 impl T3LoginStore for KeychainT3LoginStore {
     fn load(&self) -> Option<T3Login> {
-        let generation = {
-            let mut state = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = state.entry.as_ref() {
-                let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
-                if cached.fetched_at.elapsed() < ttl {
-                    return cached.login.clone();
-                }
+        let mut state = self.cache_state();
+        if let Some(cached) = state.entry.as_ref() {
+            let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
+            if cached.fetched_at.elapsed() < ttl || state.refreshing {
+                return cached.login.clone();
             }
-            if state.refreshing {
-                return state.entry.as_ref().and_then(|cached| cached.login.clone());
-            }
-            state.refreshing = true;
-            state.generation
-        };
-        let _refresh_guard = RefreshGuard { cache: &self.cache };
-        let login = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
-        let mut state = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.generation == generation {
-            state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: login.clone() });
-            login
-        } else {
-            state.entry.as_ref().and_then(|cached| cached.login.clone())
         }
+        if state.refreshing {
+            return self.wait_for_refresh(state);
+        }
+        state.refreshing = true;
+        let (saves, invalidations) = (state.saves, state.invalidations);
+        drop(state);
+        let mut refresh_guard = RefreshGuard { store: self, finished: false };
+        let read = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
+        let mut state = self.cache_state();
+        let saved = state.entry.as_ref().filter(|_| state.saves != saves).map(|cached| cached.login.clone());
+        let resolved = match saved {
+            Some(login) => login,
+            None => read,
+        };
+        if state.saves == saves && state.invalidations == invalidations {
+            state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: resolved.clone() });
+        }
+        state.last_refresh = resolved.clone();
+        state.completed_refreshes = state.completed_refreshes.wrapping_add(1);
+        state.refreshing = false;
+        refresh_guard.finished = true;
+        drop(state);
+        self.refreshed.notify_all();
+        resolved
     }
 
     fn save(&self, login: &T3Login) -> Result<(), String> {
@@ -341,15 +388,15 @@ impl T3LoginStore for KeychainT3LoginStore {
             self.invalidate();
             return Err("failed to verify T3 login saved to Keychain".to_string());
         }
-        let mut state = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.generation = state.generation.wrapping_add(1);
+        let mut state = self.cache_state();
+        state.saves = state.saves.wrapping_add(1);
         state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
         Ok(())
     }
 
     fn invalidate(&self) {
-        let mut state = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.generation = state.generation.wrapping_add(1);
+        let mut state = self.cache_state();
+        state.invalidations = state.invalidations.wrapping_add(1);
         state.entry = None;
     }
 }
@@ -1212,8 +1259,16 @@ mod tests {
         assert_eq!(store.load(), Some(login));
     }
 
+    fn wait_for_refresh_waiters(store: &KeychainT3LoginStore, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.refresh_waiters() < expected {
+            assert!(Instant::now() < deadline, "loader never waited for the refresh");
+            thread::yield_now();
+        }
+    }
+
     #[test]
-    fn keychain_load_does_not_hold_cache_lock_during_security_call() {
+    fn keychain_cold_refresh_shares_its_result_and_survives_invalidate() {
         let login = T3Login {
             origin: DEFAULT_T3_ORIGIN.to_string(),
             client_id: "c1".to_string(),
@@ -1251,7 +1306,7 @@ mod tests {
         let handle_b = thread::spawn(move || {
             let _ = b_tx.send(store_b.load());
         });
-        let result_b = b_rx.recv_timeout(Duration::from_secs(1));
+        wait_for_refresh_waiters(&store, 1);
 
         let store_inv = store.clone();
         let (inv_tx, inv_rx) = std::sync::mpsc::channel();
@@ -1263,14 +1318,64 @@ mod tests {
 
         let _ = release_tx.send(());
         let result_a = handle_a.join().unwrap();
+        let result_b = b_rx.recv_timeout(Duration::from_secs(5));
         let _ = handle_b.join();
         let _ = handle_inv.join();
 
-        assert_eq!(result_b.expect("concurrent load must not block on Keychain"), None);
         assert!(inv_done.is_ok(), "invalidate must not block on Keychain");
+        assert_eq!(result_b.expect("concurrent load returns within the bounded wait"), Some(login.clone()));
+        assert_eq!(result_a, Some(login.clone()));
         assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(result_a, None);
         assert_eq!(store.load(), Some(login));
         assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn keychain_save_during_cold_refresh_supersedes_the_value_read() {
+        let stale = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-stale".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let fresh = T3Login { access_token: "tok-fresh".to_string(), ..stale.clone() };
+        let stale_encoded = stale.to_json().to_string();
+        let fresh_encoded = fresh.to_json().to_string();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let find_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finds_for_runner = find_calls.clone();
+        let store = Arc::new(KeychainT3LoginStore::with_runner(
+            "test-fornax-save-race",
+            Arc::new(move |args, _stdin, _timeout| {
+                if args.first().map(String::as_str) == Some("-i") {
+                    return crate::util::RunOutput { code: Some(0), ..Default::default() };
+                }
+                let n = finds_for_runner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    return crate::util::RunOutput { code: Some(0), stdout: stale_encoded.clone(), ..Default::default() };
+                }
+                crate::util::RunOutput { code: Some(0), stdout: fresh_encoded.clone(), ..Default::default() }
+            }),
+        ));
+
+        let store_a = store.clone();
+        let handle_a = thread::spawn(move || store_a.load());
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("thread A entered security");
+        let store_b = store.clone();
+        let handle_b = thread::spawn(move || store_b.load());
+        wait_for_refresh_waiters(&store, 1);
+
+        assert!(store.save(&fresh).is_ok());
+        let _ = release_tx.send(());
+
+        assert_eq!(handle_a.join().unwrap(), Some(fresh.clone()));
+        assert_eq!(handle_b.join().unwrap(), Some(fresh.clone()));
+        let finds_before_cached_load = find_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.load(), Some(fresh));
+        assert_eq!(find_calls.load(std::sync::atomic::Ordering::SeqCst), finds_before_cached_load);
     }
 }
