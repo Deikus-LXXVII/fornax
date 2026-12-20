@@ -59,7 +59,8 @@ use fornax::mcp::{handle_request, SocketBackend};
 use fornax::relay_client::RelayClient;
 use fornax::relay_server::{start as start_relay, RelayServerConfig};
 use fornax::server::{serve_connection, Origin, ServerContext};
-use fornax::store::{NewNotification, Store};
+use fornax::events::EventKind;
+use fornax::store::Store;
 use fornax::tools::{call_tool, call_tool_for_thread};
 use fornax::wake::{
     pkce_challenge, run_t3_login_with, Delivery, MemoryT3LoginStore, NotifyThread, T3Login,
@@ -660,45 +661,40 @@ fn t3_mcp_waker_handles_json_sse_401_escalation_and_login_states() {
     let _ = denied_stub.finish();
 }
 
+fn enqueue_outbox_row(
+    h: &Harness,
+    kind: EventKind,
+    wait_id: Option<&str>,
+    job_id: Option<&str>,
+    now: f64,
+) -> fornax::store::NotificationRow {
+    let payload = json!({"event": kind.name(), "wait_id": wait_id, "job_id": job_id});
+    h.engine
+        .store
+        .enqueue_event_notification(TEST_THREAD_ID, kind, wait_id, job_id, &payload, now, now)
+        .unwrap()
+}
+
 #[test]
 fn outbox_delivers_oldest_first_retries_with_backoff_and_gives_up() {
     let h = harness(vec![]);
-    let first = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "gpu_allocated", wait_id: Some("w1"), job_id: None, message: "first" },
-            100.0,
-        )
-        .unwrap();
-    let second = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("j1"), message: "second" },
-            100.0,
-        )
-        .unwrap();
+    let first = enqueue_outbox_row(&h, EventKind::GpuAllocated, Some("w1"), None, 100.0);
+    let second = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("j1"), 100.0);
+    assert!(first.message.starts_with(&format!("[fornax] #{} gpu_allocated:", first.id)), "{}", first.message);
+    assert!(second.message.starts_with(&format!("[fornax] #{} job_completed:", second.id)), "{}", second.message);
 
     h.waker.push_outcome(Ok(Delivery::Started));
     h.waker.push_outcome(Ok(Delivery::Queued));
     let done = h.engine.deliver_due_notifications(100.0).unwrap();
     assert_eq!(done.delivered, 2);
     let calls = h.waker.calls();
-    assert_eq!(calls[0].message, "first");
-    assert_eq!(calls[1].message, "second");
+    assert_eq!(calls[0].message, first.message);
+    assert_eq!(calls[1].message, second.message);
     let rows = h.engine.store.list_notifications().unwrap();
     assert_eq!(rows.iter().find(|row| row.id == first.id).unwrap().delivery.as_deref(), Some("started"));
     assert_eq!(rows.iter().find(|row| row.id == second.id).unwrap().delivery.as_deref(), Some("queued"));
 
-    let retry_row = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_failed", wait_id: None, job_id: Some("j2"), message: "retry" },
-            200.0,
-        )
-        .unwrap();
+    let retry_row = enqueue_outbox_row(&h, EventKind::JobFailed, None, Some("j2"), 200.0);
     h.waker.set_default(Err(WakeError::Unreachable("down".to_string())));
 
     assert_eq!(h.engine.deliver_due_notifications(200.0).unwrap().failed, 1);
@@ -1342,32 +1338,8 @@ fn settle_wait_rolls_back_atomically_and_adds_followup_when_initial_row_already_
 fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() {
     let h = harness(vec![live("s-401", "A100")]);
     let now = fornax::util::now_ts();
-    h.engine
-        .store
-        .enqueue_notification(
-            NewNotification {
-                thread: TEST_THREAD_ID,
-                kind: "job_completed",
-                wait_id: None,
-                job_id: Some("j1"),
-                message: "first",
-            },
-            now,
-        )
-        .unwrap();
-    h.engine
-        .store
-        .enqueue_notification(
-            NewNotification {
-                thread: TEST_THREAD_ID,
-                kind: "job_failed",
-                wait_id: None,
-                job_id: Some("j2"),
-                message: "second",
-            },
-            now,
-        )
-        .unwrap();
+    enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("j1"), now);
+    enqueue_outbox_row(&h, EventKind::JobFailed, None, Some("j2"), now);
     h.waker.set_default(Err(WakeError::Unauthorized));
 
     let outcome = h.engine.deliver_due_notifications(now).unwrap();
@@ -1406,48 +1378,13 @@ fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() 
 fn outbox_expires_undelivered_after_24h_and_prunes_delivered_and_expired_after_7d() {
     let h = harness(vec![]);
     let base = 1_000_000.0;
-    let stale_undelivered = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("old"), message: "stale" },
-            base,
-        )
-        .unwrap();
-    let boundary_undelivered = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("edge"), message: "edge" },
-            base + 1.0,
-        )
-        .unwrap();
-    let fresh_undelivered = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("fresh"), message: "fresh" },
-            base + 100.0,
-        )
-        .unwrap();
-    let old_delivered = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("d-old"), message: "d-old" },
-            base,
-        )
-        .unwrap();
+    let stale_undelivered = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("old"), base);
+    let boundary_undelivered = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("edge"), base + 1.0);
+    let fresh_undelivered = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("fresh"), base + 100.0);
+    let old_delivered = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("d-old"), base);
     h.engine.store.mark_notification_delivered(old_delivered.id, Delivery::Steered, base).unwrap();
 
-    let recent_delivered = h
-        .engine
-        .store
-        .enqueue_notification(
-            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("d-new"), message: "d-new" },
-            base + 86_400.0,
-        )
-        .unwrap();
+    let recent_delivered = enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("d-new"), base + 86_400.0);
     h.engine
         .store
         .mark_notification_delivered(recent_delivered.id, Delivery::Queued, base + 86_400.0)
@@ -1457,7 +1394,7 @@ fn outbox_expires_undelivered_after_24h_and_prunes_delivered_and_expired_after_7
     let outcome = h.engine.deliver_due_notifications(check_at).unwrap();
     assert_eq!(outcome.delivered, 2);
     let sent: Vec<String> = h.waker.calls().into_iter().map(|call| call.message).collect();
-    assert_eq!(sent, vec!["edge", "fresh"]);
+    assert_eq!(sent, vec![boundary_undelivered.message.clone(), fresh_undelivered.message.clone()]);
 
     let rows = h.engine.store.list_notifications().unwrap();
     let stale_row = rows.iter().find(|row| row.id == stale_undelivered.id).unwrap();
@@ -1500,7 +1437,7 @@ impl ThreadWaker for UpdateDuringSendWaker {
                 .update_or_followup_wait_notification(
                     id,
                     TEST_THREAD_ID,
-                    fornax::events::EventKind::GpuAllocated,
+                    EventKind::GpuAllocated,
                     "w-race",
                     &payload,
                     50.0,
@@ -1520,7 +1457,7 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
     let first = store
         .enqueue_event_notification(
             TEST_THREAD_ID,
-            fornax::events::EventKind::GpuAllocated,
+            EventKind::GpuAllocated,
             Some("w-race"),
             None,
             &allocated,
@@ -1558,11 +1495,7 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
 fn rejected_login_is_not_retried_until_its_fingerprint_changes() {
     let h = harness(vec![]);
     let now = fornax::util::now_ts();
-    let payload = json!({"event": "job_completed", "job_id": "j-rejected", "status": "completed"});
-    h.engine
-        .store
-        .enqueue_event_notification(TEST_THREAD_ID, fornax::events::EventKind::JobCompleted, None, Some("j-rejected"), &payload, now, now)
-        .unwrap();
+    enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("j-rejected"), now);
     h.waker.set_default(Err(WakeError::Unauthorized));
 
     assert!(h.engine.deliver_due_notifications(now).unwrap().waiting_for_login);
