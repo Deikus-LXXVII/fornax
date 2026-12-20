@@ -38,6 +38,7 @@ pub const IDLE_PROBE_SEC: f64 = 55.0;
 pub const BASE_GRACE_SEC: f64 = 120.0;
 pub const EXTENDED_GRACE_SEC: f64 = 420.0;
 pub const QUEUE_SAFETY_SEC: f64 = 420.0;
+pub const QUEUED_LAUNCH_NOTIFY_DELAY_SEC: f64 = 120.0;
 pub const EXTEND_MIN_SEC: i64 = 60;
 pub const EXTEND_MAX_SEC: i64 = 1800;
 pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
@@ -1174,42 +1175,61 @@ impl Engine {
         if result.get("allocated").and_then(Value::as_bool) == Some(true) {
             let tier = result.get("accelerator").and_then(Value::as_str).unwrap_or("").to_string();
             let reused = result.get("reused").and_then(Value::as_bool) == Some(true);
-            if self.store.finish_wait(&wait.wait_id, "allocated", Some(&tier), None)? {
-                if !reused {
-                    self.store.set_session_auto_stop(
-                        &wait.session_name,
-                        now + QUEUE_SAFETY_SEC,
-                        "gpu_allocated_unclaimed",
-                        &tier,
+            let safety_deadline = (!reused).then_some(now + QUEUE_SAFETY_SEC);
+            let mut payload = self.wait_payload(wait, "gpu_allocated", "allocated", Some(&tier), None);
+            if reused {
+                if let Some(fields) = payload.as_object_mut() {
+                    fields.remove("auto_stop_in_sec");
+                    fields.insert("reused".to_string(), json!(true));
+                }
+            }
+            let initial_next_attempt = if wait.launch_json.is_some() {
+                now + QUEUED_LAUNCH_NOTIFY_DELAY_SEC
+            } else {
+                now
+            };
+            let Some(notification_id) = self.store.settle_allocated_wait(
+                &wait.wait_id,
+                &wait.session_name,
+                &tier,
+                safety_deadline,
+                wait.notify_thread.as_deref(),
+                &payload,
+                now,
+                initial_next_attempt,
+            )? else {
+                return Ok(());
+            };
+            if let Some(raw_launch) = &wait.launch_json {
+                match self.run_queued_launch(wait, raw_launch) {
+                    Ok(job_id) => {
+                        if let Some(fields) = payload.as_object_mut() {
+                            fields.remove("auto_stop_in_sec");
+                            fields.insert("job_id".to_string(), json!(job_id));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(fields) = payload.as_object_mut() {
+                            fields.insert(
+                                "launch_error".to_string(),
+                                json!(truncate_chars(&scrub_colab_output(&error), 400)),
+                            );
+                        }
+                    }
+                }
+                if let (Some(id), Some(thread)) = (notification_id, wait.notify_thread.as_deref()) {
+                    self.store.update_or_followup_wait_notification(
+                        id,
+                        thread,
+                        EventKind::GpuAllocated,
+                        &wait.wait_id,
+                        &payload,
                         now,
                     )?;
                 }
-                let mut payload = self.wait_payload(wait, "gpu_allocated", "allocated", Some(&tier), None);
-                if reused {
-                    if let Some(fields) = payload.as_object_mut() {
-                        fields.remove("auto_stop_in_sec");
-                        fields.insert("reused".to_string(), json!(true));
-                    }
-                }
-                if let Some(raw_launch) = &wait.launch_json {
-                    match self.run_queued_launch(wait, raw_launch) {
-                        Ok(job_id) => {
-                            if let Some(fields) = payload.as_object_mut() {
-                                fields.remove("auto_stop_in_sec");
-                                fields.insert("job_id".to_string(), json!(job_id));
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(fields) = payload.as_object_mut() {
-                                fields.insert(
-                                    "launch_error".to_string(),
-                                    json!(truncate_chars(&scrub_colab_output(&error), 400)),
-                                );
-                            }
-                        }
-                    }
-                }
-                self.enqueue_wait_event(wait, EventKind::GpuAllocated, &payload, now)?;
+            }
+            if notification_id.is_some() {
+                self.notification_waker.wake();
             }
             return Ok(());
         }

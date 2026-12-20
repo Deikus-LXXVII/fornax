@@ -1571,6 +1571,81 @@ impl Store {
         Ok(changed == 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_allocated_wait(
+        &self,
+        wait_id: &str,
+        session_name: &str,
+        tier: &str,
+        safety_deadline: Option<f64>,
+        notify_thread: Option<&str>,
+        payload: &Value,
+        now: f64,
+        next_attempt_at: f64,
+    ) -> DbResult<Option<Option<i64>>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "update gpu_wait_queue set status='allocated', allocated_tier=?1, error=null where wait_id=?2 and status='queued'",
+            params![tier, wait_id],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        if let Some(deadline) = safety_deadline {
+            tx.execute(
+                "insert into sessions(name, accelerator, status, details, first_seen, last_seen, auto_stop_after_ts, auto_stop_reason)
+                 values(?1,?2,'running','',?3,?3,?4,'gpu_allocated_unclaimed')
+                 on conflict(name) do update set status='running', accelerator=coalesce(nullif(excluded.accelerator,''), sessions.accelerator),
+                    auto_stop_after_ts=excluded.auto_stop_after_ts, auto_stop_reason=excluded.auto_stop_reason",
+                params![session_name, tier, now, deadline],
+            )?;
+        }
+        let notification_id = match notify_thread {
+            Some(thread) => Some(
+                insert_event_notification(
+                    &tx,
+                    thread,
+                    crate::events::EventKind::GpuAllocated,
+                    Some(wait_id),
+                    None,
+                    payload,
+                    now,
+                    next_attempt_at,
+                )?
+                .id,
+            ),
+            None => None,
+        };
+        tx.commit()?;
+        Ok(Some(notification_id))
+    }
+
+    pub fn update_or_followup_wait_notification(
+        &self,
+        notification_id: i64,
+        thread: &str,
+        kind: crate::events::EventKind,
+        wait_id: &str,
+        payload: &Value,
+        now: f64,
+    ) -> DbResult<NotificationRow> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let message = crate::events::render_event(notification_id, kind, payload);
+        let updated = tx.execute(
+            "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null",
+            params![message, now, notification_id],
+        )?;
+        let row = if updated == 1 {
+            tx.query_row("select * from agent_notifications where id=?", [notification_id], NotificationRow::from_row)?
+        } else {
+            insert_event_notification(&tx, thread, kind, Some(wait_id), None, payload, now, now)?
+        };
+        tx.commit()?;
+        Ok(row)
+    }
+
     pub fn issue_confirmation(&self, request_hash: &str, now: f64) -> DbResult<String> {
         let token = format!("cf-{}", random_hex(6));
         let conn = self.conn();
