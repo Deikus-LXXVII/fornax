@@ -1492,6 +1492,51 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
 }
 
 #[test]
+fn superseded_row_whose_send_fails_is_never_sent_again() {
+    let failures = [
+        WakeError::Unreachable("connection refused".to_string()),
+        WakeError::LoginMissing,
+        WakeError::LoginExpired,
+        WakeError::Unauthorized,
+    ];
+    for failure in failures {
+        let dir = TempDir::new("superseded-send");
+        let cfg = Config::for_data_dir(dir.path.join("data"), "fake-colab");
+        let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
+        let allocated = json!({"event": "gpu_allocated", "wait_id": "w-race", "status": "allocated"});
+        let first = store
+            .enqueue_event_notification(TEST_THREAD_ID, EventKind::GpuAllocated, Some("w-race"), None, &allocated, 40.0, 40.0)
+            .unwrap();
+        let launched = json!({"event": "gpu_allocated", "wait_id": "w-race", "status": "allocated", "job_id": "j-race"});
+        let inner = FakeThreadWaker::new();
+        inner.push_outcome(Err(failure.clone()));
+        let waker = Arc::new(UpdateDuringSendWaker {
+            store: store.clone(),
+            pending_update: Mutex::new(Some((first.id, launched))),
+            inner: inner.clone(),
+        });
+        let login = MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+        let engine = Engine::new(cfg, FakeColab::new(vec![]), store.clone(), login.clone(), waker);
+
+        assert_eq!(engine.deliver_due_notifications(50.0).unwrap().delivered, 0, "{failure:?}");
+        login.set(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+        assert_eq!(engine.deliver_due_notifications(51.0).unwrap().delivered, 1, "{failure:?}");
+        assert_eq!(engine.deliver_due_notifications(50.0 + 3600.0).unwrap().delivered, 0, "{failure:?}");
+
+        let calls = inner.calls();
+        assert_eq!(calls.len(), 2, "{failure:?}");
+        assert_eq!(calls[0].message, first.message);
+        assert_eq!(calls[1].payload()["job_id"], "j-race", "{failure:?}");
+        let rows = store.list_notifications().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].delivered_at.is_none(), "{failure:?}");
+        assert!(rows[0].next_attempt_at.is_none(), "{failure:?}");
+        assert!(rows[0].expired_at.is_some(), "{failure:?}");
+        assert!(rows[1].delivered_at.is_some(), "{failure:?}");
+    }
+}
+
+#[test]
 fn rejected_login_is_not_retried_until_its_fingerprint_changes() {
     let h = harness(vec![]);
     let now = fornax::util::now_ts();

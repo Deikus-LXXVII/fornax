@@ -134,13 +134,15 @@ create table if not exists agent_notifications(
     delivered_at real,
     expired_at real,
     delivery text,
-    last_error text
+    last_error text,
+    superseded_by integer
 );
 create index if not exists idx_agent_notifications_due on agent_notifications(delivered_at, next_attempt_at, id);
 ";
 
-const NOTIFICATION_MIGRATIONS: [(&str, &str); 1] = [
+const NOTIFICATION_MIGRATIONS: [(&str, &str); 2] = [
     ("expired_at", "real"),
+    ("superseded_by", "integer"),
 ];
 
 const WAIT_MIGRATIONS: [(&str, &str); 3] = [
@@ -711,6 +713,15 @@ pub(crate) fn insert_event_notification(
     let message = crate::events::render_event(id, kind, payload);
     conn.execute("update agent_notifications set message=? where id=?", params![message, id])?;
     conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
+}
+
+fn expire_superseded_notification(conn: &Connection, id: i64, error: &str, now: f64) -> DbResult<bool> {
+    let expired = conn.execute(
+        "update agent_notifications set next_attempt_at=null, expired_at=?, last_error='superseded: ' || ?
+         where id=? and superseded_by is not null and delivered_at is null and expired_at is null",
+        params![now, error, id],
+    )?;
+    Ok(expired == 1)
 }
 
 impl Store {
@@ -1669,7 +1680,12 @@ impl Store {
         let row = if updated == 1 {
             tx.query_row("select * from agent_notifications where id=?", [notification_id], NotificationRow::from_row)?
         } else {
-            insert_event_notification(&tx, thread, kind, Some(wait_id), None, payload, now, now)?
+            let followup = insert_event_notification(&tx, thread, kind, Some(wait_id), None, payload, now, now)?;
+            tx.execute(
+                "update agent_notifications set superseded_by=?, next_attempt_at=null where id=? and delivered_at is null and expired_at is null",
+                params![followup.id, notification_id],
+            )?;
+            followup
         };
         tx.commit()?;
         Ok(row)
@@ -1813,9 +1829,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn record_notification_waiting_for_login(&self, id: i64, error: &str) -> DbResult<()> {
+    pub fn record_notification_waiting_for_login(&self, id: i64, error: &str, now: f64) -> DbResult<()> {
         let conn = self.conn();
         self.claimed_notifications().remove(&id);
+        if expire_superseded_notification(&conn, id, error, now)? {
+            return Ok(());
+        }
         conn.execute(
             "update agent_notifications set last_error=? where id=?",
             params![error, id],
@@ -1826,6 +1845,9 @@ impl Store {
     pub fn record_notification_failure(&self, id: i64, error: &str, now: f64) -> DbResult<Option<Option<f64>>> {
         let conn = self.conn();
         self.claimed_notifications().remove(&id);
+        if expire_superseded_notification(&conn, id, error, now)? {
+            return Ok(Some(None));
+        }
         let previous: Option<i64> = conn
             .query_row(
                 "select attempts from agent_notifications where id=? and delivered_at is null and expired_at is null",
