@@ -858,6 +858,7 @@ impl Engine {
                 disable_idle_watchdog: args.disable_idle_watchdog,
                 preflight: validated_preflight,
                 experiment: Some(experiment_context),
+                notify_thread: None,
             },
             artifact_spec.as_ref(),
             now_ts(),

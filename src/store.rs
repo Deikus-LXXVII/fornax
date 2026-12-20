@@ -120,14 +120,36 @@ create table if not exists pending_confirmations(
     created_at real not null,
     expires_at real not null
 );
+
+create table if not exists agent_notifications(
+    id integer primary key autoincrement,
+    created_at real not null,
+    thread text not null,
+    kind text not null,
+    wait_id text,
+    job_id text,
+    message text not null,
+    attempts int not null default 0,
+    next_attempt_at real,
+    delivered_at real,
+    delivery text,
+    last_error text
+);
+create index if not exists idx_agent_notifications_due on agent_notifications(delivered_at, next_attempt_at, id);
 ";
+
+const WAIT_MIGRATIONS: [(&str, &str); 3] = [
+    ("notify_thread", "text"),
+    ("launch_json", "text"),
+    ("preflight_json", "text"),
+];
 
 const SESSION_MIGRATIONS: [(&str, &str); 2] = [
     ("auto_stop_after_ts", "real"),
     ("auto_stop_reason", "text"),
 ];
 
-const JOB_MIGRATIONS: [(&str, &str); 18] = [
+const JOB_MIGRATIONS: [(&str, &str); 19] = [
     ("stop_pending", "int not null default 0"),
     ("launcher_pid", "int"),
     ("missed_probes", "int not null default 0"),
@@ -146,6 +168,7 @@ const JOB_MIGRATIONS: [(&str, &str); 18] = [
     ("efficiency_json", "text"),
     ("efficiency_notified", "int not null default 0"),
     ("preflight_json", "text"),
+    ("notify_thread", "text"),
 ];
 
 const EXPERIMENT_JOB_MIGRATIONS: [(&str, &str); 3] = [
@@ -203,6 +226,7 @@ pub struct Job {
     pub diverged_notified: bool,
     pub efficiency: EfficiencyState,
     pub efficiency_notified: i64,
+    pub notify_thread: Option<String>,
 }
 
 fn text_list(raw: Option<String>) -> Vec<String> {
@@ -283,6 +307,7 @@ impl Job {
                 .map(|raw| EfficiencyState::from_json_text(&raw))
                 .unwrap_or_default(),
             efficiency_notified: row.get::<_, Option<i64>>("efficiency_notified")?.unwrap_or(0),
+            notify_thread: row.get("notify_thread")?,
         })
     }
 
@@ -439,6 +464,9 @@ pub struct WaitRow {
     pub attempts: i64,
     pub allocated_tier: Option<String>,
     pub error: Option<String>,
+    pub notify_thread: Option<String>,
+    pub launch_json: Option<String>,
+    pub preflight_json: Option<String>,
 }
 
 impl WaitRow {
@@ -457,6 +485,9 @@ impl WaitRow {
             attempts: row.get("attempts")?,
             allocated_tier: row.get("allocated_tier")?,
             error: row.get("error")?,
+            notify_thread: row.get("notify_thread")?,
+            launch_json: row.get("launch_json")?,
+            preflight_json: row.get("preflight_json")?,
         })
     }
 
@@ -475,8 +506,57 @@ impl WaitRow {
             "attempts": self.attempts,
             "allocated_tier": self.allocated_tier,
             "error": self.error,
+            "notify_thread": self.notify_thread,
+            "has_launch": self.launch_json.is_some(),
         })
     }
+}
+
+pub const NOTIFICATION_MAX_RETRIES: i64 = 3;
+pub const NOTIFICATION_RETRY_BACKOFF_SEC: [f64; 3] = [30.0, 120.0, 600.0];
+
+#[derive(Debug, Clone)]
+pub struct NotificationRow {
+    pub id: i64,
+    pub created_at: f64,
+    pub thread: String,
+    pub kind: String,
+    pub wait_id: Option<String>,
+    pub job_id: Option<String>,
+    pub message: String,
+    pub attempts: i64,
+    pub next_attempt_at: Option<f64>,
+    pub delivered_at: Option<f64>,
+    pub delivery: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl NotificationRow {
+    fn from_row(row: &Row<'_>) -> DbResult<NotificationRow> {
+        Ok(NotificationRow {
+            id: row.get("id")?,
+            created_at: row.get("created_at")?,
+            thread: row.get("thread")?,
+            kind: row.get("kind")?,
+            wait_id: row.get("wait_id")?,
+            job_id: row.get("job_id")?,
+            message: row.get("message")?,
+            attempts: row.get("attempts")?,
+            next_attempt_at: row.get("next_attempt_at")?,
+            delivered_at: row.get("delivered_at")?,
+            delivery: row.get("delivery")?,
+            last_error: row.get("last_error")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewNotification<'a> {
+    pub thread: &'a str,
+    pub kind: &'a str,
+    pub wait_id: Option<&'a str>,
+    pub job_id: Option<&'a str>,
+    pub message: &'a str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -494,6 +574,7 @@ pub struct NewJob {
     pub disable_idle_watchdog: bool,
     pub preflight: Option<Value>,
     pub experiment: Option<Value>,
+    pub notify_thread: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -580,8 +661,8 @@ fn insert_job_row(conn: &Connection, job_id: &str, new_job: &NewJob, now: f64) -
     conn.execute(
         "insert into jobs(job_id, name, session_name, command, progress_path, log_path, proc_pattern, done_marker,
             launcher_pid, missed_probes, auto_stop, stop_pending, status, created_at, updated_at, alerts_json,
-            log_tail_json, auto_stop_grace_sec, disable_idle_watchdog, preflight_json, experiment_json)
-         values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]',?,?,?,?)",
+            log_tail_json, auto_stop_grace_sec, disable_idle_watchdog, preflight_json, experiment_json, notify_thread)
+         values(?,?,?,?,?,?,?,?,?,0,?,0,'running',?,?,'[]','[]',?,?,?,?,?)",
         params![
             job_id,
             new_job.name,
@@ -599,6 +680,7 @@ fn insert_job_row(conn: &Connection, job_id: &str, new_job: &NewJob, now: f64) -
             i64::from(new_job.disable_idle_watchdog),
             opt_json_text(&new_job.preflight),
             opt_json_text(&new_job.experiment),
+            new_job.notify_thread,
         ],
     )?;
     Ok(())
@@ -662,6 +744,9 @@ impl Store {
         }
         for (column, declaration) in EXPERIMENT_JOB_MIGRATIONS {
             ensure_column(&conn, "jobs", column, declaration)?;
+        }
+        for (column, declaration) in WAIT_MIGRATIONS {
+            ensure_column(&conn, "gpu_wait_queue", column, declaration)?;
         }
         ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
         conn.execute_batch(crate::delivery_store::DELIVERY_SCHEMA)?;
@@ -1358,10 +1443,27 @@ impl Store {
         poll_interval_sec: i64,
         now: f64,
     ) -> DbResult<WaitRow> {
+        self.enqueue_wait_with_launch(session, tiers, high_mem, max_wait_sec, poll_interval_sec, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_wait_with_launch(
+        &self,
+        session: &str,
+        tiers: &[String],
+        high_mem: bool,
+        max_wait_sec: i64,
+        poll_interval_sec: i64,
+        notify_thread: Option<&str>,
+        launch_json: Option<&str>,
+        preflight_json: Option<&str>,
+        now: f64,
+    ) -> DbResult<WaitRow> {
         let wait_id = format!("wait-{}", random_hex(5));
         self.conn().execute(
-            "insert into gpu_wait_queue(wait_id, session_name, tiers_json, high_mem, max_wait_sec, poll_interval_sec, status, created_at, deadline_at)
-             values(?,?,?,?,?,?,'queued',?,?)",
+            "insert into gpu_wait_queue(wait_id, session_name, tiers_json, high_mem, max_wait_sec, poll_interval_sec,
+                status, created_at, deadline_at, notify_thread, launch_json, preflight_json)
+             values(?,?,?,?,?,?,'queued',?,?,?,?,?)",
             params![
                 wait_id,
                 session,
@@ -1371,6 +1473,9 @@ impl Store {
                 poll_interval_sec,
                 now,
                 now + max_wait_sec as f64,
+                notify_thread,
+                launch_json,
+                preflight_json,
             ],
         )?;
         Ok(self.get_wait(&wait_id)?.expect("inserted wait exists"))
@@ -1487,6 +1592,96 @@ impl Store {
             params![token, request_hash, now],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn enqueue_notification(&self, notification: NewNotification<'_>, now: f64) -> DbResult<NotificationRow> {
+        let conn = self.conn();
+        conn.execute(
+            "insert into agent_notifications(created_at, thread, kind, wait_id, job_id, message, attempts, next_attempt_at)
+             values(?,?,?,?,?,?,0,?)",
+            params![
+                now,
+                notification.thread,
+                notification.kind,
+                notification.wait_id,
+                notification.job_id,
+                notification.message,
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
+    }
+
+    pub fn due_notifications(&self, now: f64) -> DbResult<Vec<NotificationRow>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "select * from agent_notifications
+             where delivered_at is null and next_attempt_at is not null and next_attempt_at <= ?
+             order by created_at, id",
+        )?;
+        let rows = statement
+            .query_map([now], NotificationRow::from_row)?
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_notifications(&self) -> DbResult<Vec<NotificationRow>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("select * from agent_notifications order by id")?;
+        let rows = statement
+            .query_map([], NotificationRow::from_row)?
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn next_notification_at(&self) -> DbResult<Option<f64>> {
+        self.conn()
+            .query_row(
+                "select min(next_attempt_at) from agent_notifications where delivered_at is null and next_attempt_at is not null",
+                [],
+                |row| row.get::<_, Option<f64>>(0),
+            )
+    }
+
+    pub fn mark_notification_delivered(&self, id: i64, delivery: crate::wake::Delivery, now: f64) -> DbResult<()> {
+        self.conn().execute(
+            "update agent_notifications set attempts=attempts+1, next_attempt_at=null, delivered_at=?, delivery=?, last_error=null where id=?",
+            params![now, delivery.as_str(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_notification_waiting_for_login(&self, id: i64, error: &str) -> DbResult<()> {
+        self.conn().execute(
+            "update agent_notifications set last_error=? where id=?",
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_notification_failure(&self, id: i64, error: &str, now: f64) -> DbResult<Option<Option<f64>>> {
+        let conn = self.conn();
+        let previous: Option<i64> = conn
+            .query_row(
+                "select attempts from agent_notifications where id=? and delivered_at is null",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
+        let attempts = previous + 1;
+        let next_attempt_at = usize::try_from(attempts - 1)
+            .ok()
+            .and_then(|index| NOTIFICATION_RETRY_BACKOFF_SEC.get(index))
+            .map(|delay| now + delay);
+        conn.execute(
+            "update agent_notifications set attempts=?, next_attempt_at=?, last_error=? where id=?",
+            params![attempts, next_attempt_at, error, id],
+        )?;
+        Ok(Some(next_attempt_at))
     }
 
     pub fn expire_confirmation_for_test(&self, token: &str, expires_at: f64) -> DbResult<()> {
