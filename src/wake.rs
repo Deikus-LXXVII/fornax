@@ -209,9 +209,12 @@ struct CachedT3Login {
     login: Option<T3Login>,
 }
 
+type SecurityRunner = Arc<dyn Fn(&[String], Option<&str>, Duration) -> crate::util::RunOutput + Send + Sync>;
+
 pub struct KeychainT3LoginStore {
     service: String,
     cache: Mutex<Option<CachedT3Login>>,
+    runner: SecurityRunner,
 }
 
 impl KeychainT3LoginStore {
@@ -219,7 +222,34 @@ impl KeychainT3LoginStore {
         KeychainT3LoginStore {
             service: T3_LOGIN_KEYCHAIN_SERVICE.to_string(),
             cache: Mutex::new(None),
+            runner: Arc::new(|args, stdin_text, timeout| run_process("security", args, stdin_text, timeout)),
         }
+    }
+
+    #[cfg(test)]
+    fn with_runner(service: &str, runner: SecurityRunner) -> Self {
+        KeychainT3LoginStore {
+            service: service.to_string(),
+            cache: Mutex::new(None),
+            runner,
+        }
+    }
+
+    fn read_uncached_with(runner: &SecurityRunner, service: &str) -> Option<T3Login> {
+        let output = runner(
+            &["find-generic-password".to_string(), "-s".to_string(), service.to_string(), "-w".to_string()],
+            None,
+            Duration::from_secs(5),
+        );
+        if output.spawn_failed || output.timed_out || output.code != Some(0) {
+            return None;
+        }
+        let raw = output.stdout.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(raw).ok()?;
+        T3Login::from_json(&parsed)
     }
 
     pub fn read_uncached(service: &str) -> Option<T3Login> {
@@ -257,7 +287,7 @@ impl T3LoginStore for KeychainT3LoginStore {
                 return cached.login.clone();
             }
         }
-        let login = KeychainT3LoginStore::read_uncached(&self.service);
+        let login = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
         *slot = Some(CachedT3Login { fetched_at: Instant::now(), login: login.clone() });
         login
     }
@@ -272,9 +302,14 @@ impl T3LoginStore for KeychainT3LoginStore {
             Self::escape_security_arg(&self.service),
             Self::escape_security_arg(&encoded)
         );
-        let output = run_process("security", &["-i".to_string()], Some(&command), Duration::from_secs(5));
+        let output = (self.runner)(&["-i".to_string()], Some(&command), Duration::from_secs(5));
         if output.spawn_failed || output.timed_out || output.code != Some(0) || output.stderr.to_lowercase().contains("error") {
             return Err("failed to save T3 login to Keychain".to_string());
+        }
+        let readback = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
+        if readback.as_ref() != Some(login) {
+            self.invalidate();
+            return Err("failed to verify T3 login saved to Keychain".to_string());
         }
         let mut slot = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
@@ -1050,5 +1085,45 @@ mod tests {
     #[test]
     fn security_arg_escaping_handles_quotes_and_backslashes() {
         assert_eq!(KeychainT3LoginStore::escape_security_arg(r#"{"a":"b\c"}"#), r#""{\"a\":\"b\\c\"}""#);
+    }
+
+    #[test]
+    fn keychain_save_reads_back_uncached_and_fails_on_mismatch() {
+        let login = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-write".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let wrong = T3Login { access_token: "tok-stale".to_string(), ..login.clone() };
+        let readback_payload = Arc::new(Mutex::new(Some(wrong.to_json().to_string())));
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let readback_reader = readback_payload.clone();
+        let calls_writer = calls.clone();
+        let store = KeychainT3LoginStore::with_runner(
+            "test-fornax-t3-mcp",
+            Arc::new(move |args, _stdin, _timeout| {
+                calls_writer.lock().unwrap().push(args.to_vec());
+                if args.first().map(String::as_str) == Some("-i") {
+                    crate::util::RunOutput { code: Some(0), ..Default::default() }
+                } else {
+                    match readback_reader.lock().unwrap().clone() {
+                        Some(stdout) => crate::util::RunOutput { code: Some(0), stdout, ..Default::default() },
+                        None => crate::util::RunOutput { code: Some(44), ..Default::default() },
+                    }
+                }
+            }),
+        );
+
+        assert!(store.save(&login).is_err());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.lock().unwrap()[1][0], "find-generic-password");
+
+        *readback_payload.lock().unwrap() = None;
+        assert!(store.save(&login).is_err());
+
+        *readback_payload.lock().unwrap() = Some(login.to_json().to_string());
+        assert!(store.save(&login).is_ok());
+        assert_eq!(store.load(), Some(login));
     }
 }
