@@ -1255,18 +1255,6 @@ fn stage_job(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, Ap
         }
     }
     let _busy = state.acquire_job(job_id)?;
-    if preserve_shared && shared_prefixes.is_empty() {
-        let existing: Option<String> = state
-            .db()
-            .query_row("select shared_prefixes_json from jobs where job_id=?1", params![job_id], |row| row.get(0))
-            .optional()
-            .map_err(internal_error)?;
-        if let Some(raw) = existing {
-            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                shared_prefixes = parsed;
-            }
-        }
-    }
     if !drive_sources.is_empty() || !shared_sources.is_empty() {
         require_rclone(state)?;
     }
@@ -1289,6 +1277,18 @@ fn stage_job(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, Ap
         let output = run_rclone(state, &rclone_transfer_args(state, &remote_path, &destination.to_string_lossy()));
         if output.code != Some(0) {
             return Err(rclone_failure(&format!("rclone copy of shared {prefix:?}"), &output));
+        }
+    }
+    if preserve_shared && shared_prefixes.is_empty() {
+        let existing: Option<String> = state
+            .db()
+            .query_row("select shared_prefixes_json from jobs where job_id=?1", params![job_id], |row| row.get(0))
+            .optional()
+            .map_err(internal_error)?;
+        if let Some(raw) = existing {
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                shared_prefixes = parsed;
+            }
         }
     }
     let staging = build_manifest(state, job_id, "staging", &staging_dir, "", true)?;

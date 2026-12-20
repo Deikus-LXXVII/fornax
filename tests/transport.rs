@@ -313,8 +313,9 @@ fn database_migrates_old_schema_idempotently_with_private_permissions() {
         "disable_idle_watchdog",
         "idle_since_ts",
         "last_progress_hash",
-        "webhook_notified_event",
-        "webhook_notified_at",
+        "notify_thread",
+        "notified_event",
+        "notified_at",
         "diagnosis_json",
         "loss_history_json",
         "diverged_notified",
@@ -326,8 +327,41 @@ fn database_migrates_old_schema_idempotently_with_private_permissions() {
     let session_columns = store.table_columns("sessions").unwrap();
     assert!(session_columns.contains(&"auto_stop_after_ts".to_string()));
     assert!(session_columns.contains(&"auto_stop_reason".to_string()));
-    for column in ["wait_id", "session_name", "tiers_json", "high_mem", "max_wait_sec", "poll_interval_sec", "status", "created_at", "deadline_at", "last_attempt_at", "attempts", "allocated_tier", "error"] {
+    for column in [
+        "wait_id",
+        "session_name",
+        "tiers_json",
+        "high_mem",
+        "max_wait_sec",
+        "poll_interval_sec",
+        "status",
+        "created_at",
+        "deadline_at",
+        "last_attempt_at",
+        "attempts",
+        "allocated_tier",
+        "error",
+        "notify_thread",
+        "launch_json",
+        "preflight_json",
+    ] {
         assert!(store.table_columns("gpu_wait_queue").unwrap().contains(&column.to_string()), "missing gpu_wait_queue.{column}");
+    }
+    for column in [
+        "id",
+        "created_at",
+        "thread",
+        "kind",
+        "wait_id",
+        "job_id",
+        "message",
+        "attempts",
+        "next_attempt_at",
+        "delivered_at",
+        "delivery",
+        "last_error",
+    ] {
+        assert!(store.table_columns("agent_notifications").unwrap().contains(&column.to_string()), "missing agent_notifications.{column}");
     }
     for column in ["token", "request_hash", "created_at", "expires_at"] {
         assert!(store.table_columns("pending_confirmations").unwrap().contains(&column.to_string()));

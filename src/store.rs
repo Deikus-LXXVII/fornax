@@ -160,8 +160,8 @@ const JOB_MIGRATIONS: [(&str, &str); 19] = [
     ("disable_idle_watchdog", "int not null default 0"),
     ("idle_since_ts", "real"),
     ("last_progress_hash", "text"),
-    ("webhook_notified_event", "text"),
-    ("webhook_notified_at", "real"),
+    ("notified_event", "text"),
+    ("notified_at", "real"),
     ("diagnosis_json", "text"),
     ("loss_history_json", "text"),
     ("diverged_notified", "int not null default 0"),
@@ -219,8 +219,8 @@ pub struct Job {
     pub disable_idle_watchdog: bool,
     pub idle_since_ts: Option<f64>,
     pub last_progress_hash: Option<String>,
-    pub webhook_notified_event: Option<String>,
-    pub webhook_notified_at: Option<f64>,
+    pub notified_event: Option<String>,
+    pub notified_at: Option<f64>,
     pub diagnosis: Option<Value>,
     pub loss_history: Vec<LossPoint>,
     pub diverged_notified: bool,
@@ -295,8 +295,8 @@ impl Job {
             disable_idle_watchdog: flag("disable_idle_watchdog")?,
             idle_since_ts: row.get("idle_since_ts")?,
             last_progress_hash: row.get("last_progress_hash")?,
-            webhook_notified_event: row.get("webhook_notified_event")?,
-            webhook_notified_at: row.get("webhook_notified_at")?,
+            notified_event: row.get("notified_event")?,
+            notified_at: row.get("notified_at")?,
             diagnosis: row
                 .get::<_, Option<String>>("diagnosis_json")?
                 .and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -1259,9 +1259,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_job_webhook(&self, job_id: &str, event: &str, now: f64) -> DbResult<()> {
+    pub fn mark_job_notified(&self, job_id: &str, event: &str, now: f64) -> DbResult<()> {
         self.conn().execute(
-            "update jobs set webhook_notified_event=?, webhook_notified_at=? where job_id=?",
+            "update jobs set notified_event=?, notified_at=? where job_id=?",
             params![event, now, job_id],
         )?;
         Ok(())

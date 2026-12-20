@@ -802,6 +802,7 @@ fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Du
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let request = match crate::http::read_request(&mut stream) {
                     Ok(request) => request,
                     Err(_) => continue,

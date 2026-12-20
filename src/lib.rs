@@ -34,6 +34,5 @@ pub mod util;
 pub mod waiter;
 pub mod wake;
 pub mod watchdog;
-pub mod webhook;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

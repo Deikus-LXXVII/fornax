@@ -8,18 +8,22 @@ use serde_json::json;
 #[test]
 fn expired_queued_wait_times_out_before_any_attempt() {
     let h = harness(vec![]);
-    let wait = h.engine.enqueue_wait("slow", &["A100".to_string(), "L4".to_string()], false, 30, 10, 0.0).unwrap();
+    let wait = h
+        .engine
+        .enqueue_wait_with_launch("slow", &["A100".to_string(), "L4".to_string()], false, 30, 10, Some(TEST_THREAD_ID), None, None, 0.0)
+        .unwrap();
     let wait_id = wait["wait_id"].as_str().unwrap().to_string();
     let row = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
     assert_eq!(row.attempts, 0);
 
     h.engine.process_queue_at(row.deadline_at + 1.0).unwrap();
+    h.engine.deliver_due_notifications(row.deadline_at + 1.0).unwrap();
 
     let settled = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
     assert_eq!(settled.status, "timed_out");
     assert_eq!(settled.attempts, 0, "no attempt is recorded for a wait that was already late");
     assert_eq!(h.colab.with(|state| state.create_calls.len()), 0, "Colab is never asked for a GPU after the deadline");
-    assert_eq!(h.notifier.count("gpu_wait_timed_out"), 1);
+    assert_eq!(h.waker.count("gpu_wait_timed_out"), 1);
 }
 
 #[test]
@@ -58,25 +62,33 @@ fn async_wait_rejects_a_mismatched_session_and_never_arms_auto_stop_on_a_reused_
     let h = harness(vec![live("train-1", "A100")]);
     h.engine.poll_at(1_000.0).unwrap();
 
-    let mismatched = h.engine.enqueue_wait("train-1", &["G4".to_string()], false, 600, 10, 1000.0).unwrap();
+    let mismatched = h
+        .engine
+        .enqueue_wait_with_launch("train-1", &["G4".to_string()], false, 600, 10, Some(TEST_THREAD_ID), None, None, 1000.0)
+        .unwrap();
     let mismatched_id = mismatched["wait_id"].as_str().unwrap().to_string();
     let created = h.engine.store.get_wait(&mismatched_id).unwrap().unwrap().created_at;
     h.engine.process_queue_at(created + 1.0).unwrap();
+    h.engine.deliver_due_notifications(created + 1.0).unwrap();
     let failed = h.engine.store.get_wait(&mismatched_id).unwrap().unwrap();
     assert_eq!(failed.status, "failed");
     assert!(failed.error.as_deref().unwrap().contains("A100"), "{:?}", failed.error);
     assert!(failed.error.as_deref().unwrap().contains("G4"), "{:?}", failed.error);
-    assert_eq!(h.notifier.count("gpu_wait_failed"), 1);
+    assert_eq!(h.waker.count("gpu_wait_failed"), 1);
 
-    let reusing = h.engine.enqueue_wait("train-1", &["A100".to_string()], false, 600, 10, 2000.0).unwrap();
+    let reusing = h
+        .engine
+        .enqueue_wait_with_launch("train-1", &["A100".to_string()], false, 600, 10, Some(TEST_THREAD_ID), None, None, 2000.0)
+        .unwrap();
     let reusing_id = reusing["wait_id"].as_str().unwrap().to_string();
     let reuse_created = h.engine.store.get_wait(&reusing_id).unwrap().unwrap().created_at;
     h.engine.process_queue_at(reuse_created + 1.0).unwrap();
+    h.engine.deliver_due_notifications(reuse_created + 1.0).unwrap();
     assert_eq!(h.engine.store.get_wait(&reusing_id).unwrap().unwrap().status, "allocated");
     assert_eq!(h.colab.with(|state| state.create_calls.len()), 0);
     let session = h.engine.store.get_session("train-1").unwrap().unwrap();
     assert_eq!(session.auto_stop_after_ts, None, "a session this wait did not allocate gets no safety-net stop");
-    let event = h.notifier.find("gpu_allocated").unwrap();
+    let event = h.waker.find("gpu_allocated").unwrap();
     assert_eq!(event["reused"], json!(true));
     assert!(event.get("auto_stop_in_sec").is_none());
     assert_eq!(h.engine.poll_at(reuse_created + 10_000.0).unwrap()["auto_stopped"], json!([]));

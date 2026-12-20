@@ -290,7 +290,7 @@ mod tests {
         assert!(launcher.contains("runtime.unassign()"));
         assert!(launcher.contains("LIMIT = 2700"));
         assert!(launcher.contains(HEARTBEAT_PATH));
-        assert!(!launcher.contains("webhook"));
+        assert!(!launcher.contains("fornax-t3-mcp"));
         let compiled = Command::new("python3")
             .args(["-c", "import ast,sys; ast.parse(sys.stdin.read())"])
             .stdin(std::process::Stdio::piped())
