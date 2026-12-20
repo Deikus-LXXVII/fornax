@@ -10,6 +10,7 @@ pub mod diagnosis;
 pub mod efficiency;
 pub mod engine;
 pub mod errors;
+pub mod events;
 pub mod experiment_card;
 pub mod experiments;
 pub mod http;
@@ -31,7 +32,7 @@ pub mod tools;
 pub mod updater;
 pub mod util;
 pub mod waiter;
+pub mod wake;
 pub mod watchdog;
-pub mod webhook;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

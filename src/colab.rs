@@ -163,9 +163,11 @@ const RELEASE_TIMEOUT_SEC: u64 = 180;
 const RELEASED_MARKER: &str = "fornax-released ";
 const NONE_MARKER: &str = "fornax-no-assignment";
 const NAMED_MARKER: &str = "fornax-named ";
-const PINNED_NEW_SCRIPT: &str = r#"import sys
+const REFUSAL_MARKER: &str = "fornax-refusal ";
+const PINNED_NEW_SCRIPT: &str = r#"import json, sys
 sys.path = [entry for entry in sys.path if entry]
 import uuid
+import colab_cli.client as colab_client
 import colab_cli.commands.session as session_command
 pinned = uuid.UUID(sys.argv[1])
 class PinnedUuid:
@@ -174,6 +176,17 @@ class PinnedUuid:
     def uuid4(self):
         return pinned
 session_command.uuid = PinnedUuid()
+original_post_assignment = colab_client.Client._post_assignment
+def wrapped_post_assignment(self, *args, **kwargs):
+    try:
+        return original_post_assignment(self, *args, **kwargs)
+    except colab_client.ColabRequestError as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status == 412:
+            body = str(getattr(error, "response_body", None) or "")[:2000]
+            print("fornax-refusal " + json.dumps({"status": 412, "body": body}), file=sys.stderr, flush=True)
+        raise
+colab_client.Client._post_assignment = wrapped_post_assignment
 from colab_cli.cli import main
 sys.argv = ["colab"] + sys.argv[2:]
 sys.exit(main())
@@ -406,6 +419,33 @@ impl SessionList {
 
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: u16,
+    pub body: String,
+}
+
+pub fn parse_refusal(stderr: &str) -> Option<Refusal> {
+    for line in stderr.lines().map(str::trim) {
+        let Some(raw) = line.strip_prefix(REFUSAL_MARKER) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(status) = value
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+        else {
+            continue;
+        };
+        let body = value.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+        return Some(Refusal { status, body });
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateOutcome {
     pub ok: bool,
@@ -421,6 +461,7 @@ pub struct CreateOutcome {
     pub output: String,
     pub notebook_hash: Option<String>,
     pub runtime_args: Vec<String>,
+    pub refusal: Option<Refusal>,
 }
 
 impl CreateOutcome {
@@ -439,6 +480,7 @@ impl CreateOutcome {
             output: "ok".to_string(),
             notebook_hash: None,
             runtime_args: Vec::new(),
+            refusal: None,
         }
     }
 }
@@ -578,6 +620,7 @@ impl Colab for ColabClient {
         let mut args = vec!["new".to_string(), "-s".to_string(), clean_name.clone()];
         args.extend(runtime_args.iter().cloned());
         let (result, notebook_hash) = self.run_new(args);
+        let refusal = parse_refusal(&result.stderr);
         let combined = result.combined();
         let failed = !result.ok();
         let is_quota = failed && QUOTA_ERROR_RE.is_match(&combined);
@@ -599,6 +642,7 @@ impl Colab for ColabClient {
             output: truncate_chars(&combined, 600),
             notebook_hash,
             runtime_args,
+            refusal,
         })
     }
 
@@ -763,9 +807,38 @@ mod tests {
     }
 
     const STUB_INIT: &str = "import time\ntime.sleep = lambda seconds: None\n";
-    const STUB_CLIENT: &str = "class Assignment:\n    def __init__(self, endpoint):\n        self.endpoint = endpoint\n";
+    const STUB_CLIENT: &str = r#"import json, os
+class FakeResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+class ColabRequestError(Exception):
+    def __init__(self, message, request=None, response=None, response_body=None):
+        super().__init__(message)
+        self.request = request
+        self.response = response
+        self.response_body = response_body
+class Assignment:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+class Client:
+    def _post_assignment(self, *args, **kwargs):
+        plan = json.load(open(os.path.join(os.path.dirname(__file__), "plan.json")))
+        refusal = plan.get("post_refusal")
+        if refusal:
+            raise ColabRequestError("failed", response=FakeResponse(refusal["status"]), response_body=refusal["body"])
+        return None
+"#;
     const STUB_SESSION: &str = "import uuid\ndef resolve_runtime_options(gpu=None, tpu=None, *, high_mem=False):\n    return ('variant', [gpu, tpu, high_mem], 'shape')\n";
-    const STUB_CLI: &str = "import sys\nfrom colab_cli.commands import session\ndef main():\n    print('nbh', session.uuid.uuid4(), sys.argv[1:])\n    return 0\n";
+    const STUB_CLI: &str = r#"import json, os, sys
+from colab_cli.client import Client
+from colab_cli.commands import session
+def main():
+    plan = json.load(open(os.path.join(os.path.dirname(__file__), "plan.json")))
+    if plan.get("post_refusal"):
+        Client()._post_assignment()
+    print('nbh', session.uuid.uuid4(), sys.argv[1:])
+    return 0
+"#;
     const STUB_COMMON: &str = r#"import json, os
 from colab_cli.client import Assignment
 here = os.path.dirname(__file__)
@@ -911,6 +984,35 @@ state = State()
         assert_eq!(result.returncode, 1);
         let ReleaseOutcome::Failed { output } = parse_release_output(&result) else { panic!("expected a failure") };
         assert!(output.contains("RuntimeError: HTTP 503"), "{output}");
+    }
+
+    #[test]
+    fn the_pinned_script_reports_412_refusals_truncated_to_2000_chars_and_reraises() {
+        let body = "x".repeat(2500);
+        let stub = StubColabCli::new(json!({"answers": [], "post_refusal": {"status": 412, "body": body}}));
+        let result = stub.run(PINNED_NEW_SCRIPT, &[HASH, "new", "-s", "job", "--gpu", "L4"]);
+        assert!(!result.ok());
+        assert!(result.stderr.contains("ColabRequestError"), "{}", result.stderr);
+        let refusal = parse_refusal(&result.stderr).expect("refusal parsed");
+        assert_eq!(refusal.status, 412);
+        assert_eq!(refusal.body.len(), 2000);
+
+        let other = StubColabCli::new(json!({"answers": [], "post_refusal": {"status": 503, "body": "busy"}}));
+        let other_result = other.run(PINNED_NEW_SCRIPT, &[HASH, "new", "-s", "job", "--gpu", "L4"]);
+        assert!(!other_result.ok());
+        assert!(other_result.stderr.contains("ColabRequestError"), "{}", other_result.stderr);
+        assert_eq!(parse_refusal(&other_result.stderr), None);
+    }
+
+    #[test]
+    fn parse_refusal_ignores_missing_and_malformed_lines() {
+        assert_eq!(parse_refusal("plain error"), None);
+        assert_eq!(parse_refusal("fornax-refusal {bad json}"), None);
+        assert_eq!(parse_refusal("fornax-refusal {\"body\":\"no status\"}"), None);
+        assert_eq!(
+            parse_refusal("noise\nfornax-refusal {\"status\":412,\"body\":\"limit\"}\nmore"),
+            Some(Refusal { status: 412, body: "limit".to_string() })
+        );
     }
 
 }

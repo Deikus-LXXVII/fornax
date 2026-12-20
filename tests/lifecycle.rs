@@ -19,7 +19,7 @@ fn busy_gpu(jobs: Value) -> Value {
 }
 
 #[test]
-fn crash_webhook_extends_grace_from_two_to_seven_minutes() {
+fn crash_with_notify_thread_and_valid_login_extends_grace_to_seven_minutes() {
     let h = harness(vec![live("train-1", "A100")]);
     let (job_id, created) = launch(&h, "train-1", "crash", true);
     let crash_at = created + 10.0;
@@ -27,12 +27,22 @@ fn crash_webhook_extends_grace_from_two_to_seven_minutes() {
 
     let first = h.engine.poll_at(crash_at).unwrap();
     assert_eq!(first["auto_stopped"], json!([]));
+    assert_eq!(first["notifications_queued"], json!(1));
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert_eq!(job.status, "failed");
     assert!(job.stop_pending);
     assert!(!job.warn_before_stop);
     assert_eq!(job.stop_after_ts, Some(crash_at + 420.0));
-    let event = h.notifier.find("job_failed").expect("job_failed webhook");
+    assert_eq!(h.engine.deliver_due_notifications(crash_at).unwrap().delivered, 1);
+    let delivered_job = h.engine.store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(delivered_job.notified_event.as_deref(), Some("job_failed"));
+    assert_eq!(delivered_job.notified_at, Some(crash_at));
+    let row_id = h.engine.store.list_notifications().unwrap()[0].id;
+    let call = h.waker.calls()[0].clone();
+    assert_eq!(call.thread, TEST_THREAD_ID);
+    assert!(call.message.starts_with(&format!("[fornax] #{row_id} job_failed: ")), "{}", call.message);
+    assert!(call.message.contains("\nNext: "));
+    let event = h.waker.find("job_failed").expect("job_failed notification");
     assert_eq!(event["job_id"], json!(job_id));
     assert_eq!(event["session"], "train-1");
     assert_eq!(event["status"], "failed");
@@ -47,9 +57,10 @@ fn crash_webhook_extends_grace_from_two_to_seven_minutes() {
 }
 
 #[test]
-fn undelivered_webhook_keeps_two_minute_grace() {
+fn missing_login_keeps_two_minute_grace_and_leaves_notification_pending() {
     let h = harness(vec![live("train-1", "A100")]);
-    h.notifier.set_deliver(false);
+    h.t3_login.set(None);
+    h.waker.set_default(Err(fornax::wake::WakeError::LoginMissing));
     let (job_id, created) = launch(&h, "train-1", "done", true);
     let finish_at = created + 30.0;
     set_single_job_probe(&h, "train-1", busy_gpu(json!({})), &job_id, finished_probe(&job_id));
@@ -58,22 +69,37 @@ fn undelivered_webhook_keeps_two_minute_grace() {
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert_eq!(job.status, "completed");
     assert_eq!(job.stop_after_ts, Some(finish_at + 120.0));
-    assert_eq!(h.notifier.count("job_completed"), 1);
+    let batch = h.engine.deliver_due_notifications(finish_at).unwrap();
+    assert!(batch.waiting_for_login);
+    let rows = h.engine.store.list_notifications().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "job_completed");
+    assert_eq!(rows[0].attempts, 0);
+    assert!(rows[0].delivered_at.is_none());
+    assert!(rows[0].next_attempt_at.is_some());
     assert!(h.engine.poll_at(finish_at + 119.0).unwrap()["auto_stopped"].as_array().unwrap().is_empty());
     assert_eq!(h.engine.poll_at(finish_at + 121.0).unwrap()["auto_stopped"], json!(["train-1"]));
+
+    h.t3_login.set(Some(valid_test_login(finish_at + 200.0, 30.0)));
+    h.waker.set_default(Ok(fornax::wake::Delivery::Started));
+    assert_eq!(h.engine.deliver_due_notifications(finish_at + 200.0).unwrap().delivered, 1);
+    let delivered = &h.engine.store.list_notifications().unwrap()[0];
+    assert_eq!(delivered.delivery.as_deref(), Some("started"));
+    assert_eq!(delivered.attempts, 1);
 }
 
 #[test]
-fn completed_job_with_delivered_webhook_gets_seven_minutes() {
+fn completed_job_with_notify_thread_and_valid_login_gets_seven_minutes() {
     let h = harness(vec![live("train-1", "A100")]);
     let (job_id, created) = launch(&h, "train-1", "done", true);
     let finish_at = created + 30.0;
     set_single_job_probe(&h, "train-1", busy_gpu(json!({})), &job_id, finished_probe(&job_id));
     h.engine.poll_at(finish_at).unwrap();
+    h.engine.deliver_due_notifications(finish_at).unwrap();
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert_eq!(job.stop_after_ts, Some(finish_at + 420.0));
     assert!(!job.warn_before_stop);
-    assert_eq!(h.notifier.find("job_completed").unwrap()["auto_stop_in_sec"], json!(420.0));
+    assert_eq!(h.waker.find("job_completed").unwrap()["auto_stop_in_sec"], json!(420.0));
 }
 
 #[test]
@@ -82,11 +108,12 @@ fn jobs_without_auto_stop_never_stop_the_vm_but_still_notify() {
     let (job_id, created) = launch(&h, "train-1", "keep", false);
     set_single_job_probe(&h, "train-1", busy_gpu(json!({})), &job_id, finished_probe(&job_id));
     h.engine.poll_at(created + 30.0).unwrap();
+    h.engine.deliver_due_notifications(created + 30.0).unwrap();
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert!(!job.stop_pending);
-    assert_eq!(h.notifier.count("job_completed"), 1);
+    assert_eq!(h.waker.count("job_completed"), 1);
     assert!(h.engine.poll_at(created + 5000.0).unwrap()["auto_stopped"].as_array().unwrap().is_empty());
-    assert!(h.notifier.find("job_completed").unwrap().get("auto_stop_in_sec").is_none());
+    assert!(h.waker.find("job_completed").unwrap().get("auto_stop_in_sec").is_none());
 }
 
 #[test]
@@ -109,14 +136,17 @@ fn extend_auto_stop_is_capped_at_thirty_minutes_and_warns_five_minutes_before() 
     h.engine.extend_auto_stop(&job_id, 1800, finish_at + 20.0).unwrap();
 
     h.engine.poll_at(finish_at + 100.0).unwrap();
-    assert_eq!(h.notifier.count("auto_stop_warning"), 0);
+    h.engine.deliver_due_notifications(finish_at + 100.0).unwrap();
+    assert_eq!(h.waker.count("auto_stop_warning"), 0);
     let deadline = finish_at + 20.0 + 1800.0;
     h.engine.poll_at(deadline - 299.0).unwrap();
-    assert_eq!(h.notifier.count("auto_stop_warning"), 1);
-    let warning = h.notifier.find("auto_stop_warning").unwrap();
+    h.engine.deliver_due_notifications(deadline - 299.0).unwrap();
+    assert_eq!(h.waker.count("auto_stop_warning"), 1);
+    let warning = h.waker.find("auto_stop_warning").unwrap();
     assert_eq!(warning["auto_stop_in_sec"], json!(299.0));
     h.engine.poll_at(deadline - 200.0).unwrap();
-    assert_eq!(h.notifier.count("auto_stop_warning"), 1, "warning is sent once");
+    h.engine.deliver_due_notifications(deadline - 200.0).unwrap();
+    assert_eq!(h.waker.count("auto_stop_warning"), 1, "warning is sent once");
     assert!(h.engine.store.get_job(&job_id).unwrap().unwrap().auto_stop_warned_at.is_some());
     assert_eq!(h.engine.poll_at(deadline + 1.0).unwrap()["auto_stopped"], json!(["train-1"]));
 }
@@ -161,19 +191,22 @@ fn idle_watchdog_flags_after_five_minutes_then_stops_after_grace() {
     h.engine.poll_at(created + 200.0).unwrap();
     h.engine.poll_at(created + 260.0).unwrap();
     h.engine.poll_at(created + 500.0).unwrap();
-    assert_eq!(h.notifier.count("idle_job_detected"), 0);
+    h.engine.deliver_due_notifications(created + 500.0).unwrap();
+    assert_eq!(h.waker.count("idle_job_detected"), 0);
     let flagged_at = created + 561.0;
     h.engine.poll_at(flagged_at).unwrap();
+    h.engine.deliver_due_notifications(flagged_at).unwrap();
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert!(job.alerts.contains(&"idle_job_detected".to_string()));
     assert!(job.stop_pending);
     assert_eq!(job.stop_after_ts, Some(flagged_at + 420.0));
     assert!(!job.warn_before_stop);
-    assert_eq!(h.notifier.count("idle_job_detected"), 1);
+    assert_eq!(h.waker.count("idle_job_detected"), 1);
     assert_eq!(job.status, "running");
 
     h.engine.poll_at(flagged_at + 100.0).unwrap();
-    assert_eq!(h.notifier.count("idle_job_detected"), 1, "advisory webhook fires once per idle episode");
+    h.engine.deliver_due_notifications(flagged_at + 100.0).unwrap();
+    assert_eq!(h.waker.count("idle_job_detected"), 1, "advisory notification fires once per idle episode");
     assert_eq!(h.engine.poll_at(flagged_at + 421.0).unwrap()["auto_stopped"], json!(["train-1"]));
 }
 
@@ -237,7 +270,8 @@ fn idle_watchdog_opt_out_and_non_auto_stop_jobs() {
     for offset in [200.0, 260.0, 600.0, 1200.0] {
         h.engine.poll_at(created + offset).unwrap();
     }
-    assert_eq!(h.notifier.count("idle_job_detected"), 0);
+    h.engine.deliver_due_notifications(created + 1200.0).unwrap();
+    assert_eq!(h.waker.count("idle_job_detected"), 0);
     assert!(!h.engine.store.get_job(&job_id).unwrap().unwrap().stop_pending);
 
     let h2 = harness(vec![live("train-1", "A100")]);
@@ -247,7 +281,8 @@ fn idle_watchdog_opt_out_and_non_auto_stop_jobs() {
     for offset in [200.0, 260.0, 600.0] {
         h2.engine.poll_at(created2 + offset).unwrap();
     }
-    assert_eq!(h2.notifier.count("idle_job_detected"), 1);
+    h2.engine.deliver_due_notifications(created2 + 600.0).unwrap();
+    assert_eq!(h2.waker.count("idle_job_detected"), 1);
     assert!(!h2.engine.store.get_job(&job2).unwrap().unwrap().stop_pending, "advisory only without auto_stop");
 }
 
@@ -261,13 +296,15 @@ fn feed_losses(h: &Harness, job_id: &str, created: f64, losses: &[f64]) {
 }
 
 #[test]
-fn divergence_watchdog_one_time_webhook_on_spike_nan_and_plateau() {
+fn divergence_watchdog_one_time_outbox_event_on_spike_nan_and_plateau() {
     let h = harness(vec![live("train-1", "A100")]);
     let (job_id, created) = launch(&h, "train-1", "spike", true);
     feed_losses(&h, &job_id, created, &[1.0, 0.9, 0.8, 0.7, 2.5, 2.6, 2.7, 2.8, 2.9]);
-    assert_eq!(h.notifier.count("training_diverged"), 1);
+    h.engine.deliver_due_notifications(created + 90.0).unwrap();
+    assert_eq!(h.waker.count("training_diverged"), 1);
     feed_losses(&h, &job_id, created + 100.0, &[3.0, 3.1]);
-    assert_eq!(h.notifier.count("training_diverged"), 1, "one-time");
+    h.engine.deliver_due_notifications(created + 200.0).unwrap();
+    assert_eq!(h.waker.count("training_diverged"), 1, "one-time");
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert!(job.alerts.contains(&"training_diverged".to_string()));
     assert_eq!(job.status, "running");
@@ -279,16 +316,18 @@ fn divergence_watchdog_one_time_webhook_on_spike_nan_and_plateau() {
     let log = running_log(&nan_job, &["step 3/100 loss: nan"]);
     set_single_job_probe(&h2, "train-1", busy_gpu(json!({})), &nan_job, job_probe(true, &log));
     h2.engine.poll_at(nan_created + 10.0).unwrap();
-    assert_eq!(h2.notifier.count("training_diverged"), 1);
-    assert_eq!(h2.notifier.find("training_diverged").unwrap()["reason"], "non_finite_loss");
+    h2.engine.deliver_due_notifications(nan_created + 10.0).unwrap();
+    assert_eq!(h2.waker.count("training_diverged"), 1);
+    assert_eq!(h2.waker.find("training_diverged").unwrap()["reason"], "non_finite_loss");
 
     let h3 = harness(vec![live("train-1", "A100")]);
     let (flat_job, flat_created) = launch(&h3, "train-1", "flat", true);
     let mut losses = vec![2.0, 1.5, 1.2, 1.0];
     losses.extend(std::iter::repeat_n(1.0, 15));
     feed_losses(&h3, &flat_job, flat_created, &losses);
-    assert_eq!(h3.notifier.count("training_diverged"), 1);
-    assert_eq!(h3.notifier.find("training_diverged").unwrap()["reason"], "loss_plateau");
+    h3.engine.deliver_due_notifications(flat_created + 200.0).unwrap();
+    assert_eq!(h3.waker.count("training_diverged"), 1);
+    assert_eq!(h3.waker.find("training_diverged").unwrap()["reason"], "loss_plateau");
 }
 
 #[test]
@@ -308,11 +347,12 @@ fn efficiency_advisor_is_advisory_and_notifies_once_per_alert() {
         h.engine.poll_at(now).unwrap();
         now += 5.0;
     }
-    assert_eq!(h.notifier.count("low_gpu_utilization"), 1);
-    assert_eq!(h.notifier.count("low_vram_underuse"), 1);
-    let webhook = h.notifier.find("low_gpu_utilization").unwrap();
-    assert_eq!(webhook["efficiency_hint"]["kind"], "underutilized_vram_and_compute");
-    assert!(webhook["efficiency_hint"]["recommendations"].as_array().unwrap().len() >= 2);
+    h.engine.deliver_due_notifications(now).unwrap();
+    assert_eq!(h.waker.count("low_gpu_utilization"), 1);
+    assert_eq!(h.waker.count("low_vram_underuse"), 1);
+    let notification = h.waker.find("low_gpu_utilization").unwrap();
+    assert_eq!(notification["efficiency_hint"]["kind"], "underutilized_vram_and_compute");
+    assert!(notification["efficiency_hint"]["recommendations"].as_array().unwrap().len() >= 2);
 
     let job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert!(job.alerts.contains(&"low_gpu_utilization".to_string()));
@@ -348,8 +388,9 @@ fn efficiency_advisor_ignores_well_utilized_and_non_gpu_sessions() {
         h.engine.poll_at(now).unwrap();
         now += 5.0;
     }
-    assert_eq!(h.notifier.count("low_gpu_utilization"), 0);
-    assert_eq!(h.notifier.count("low_vram_underuse"), 0);
+    h.engine.deliver_due_notifications(now).unwrap();
+    assert_eq!(h.waker.count("low_gpu_utilization"), 0);
+    assert_eq!(h.waker.count("low_vram_underuse"), 0);
     assert!(h.engine.store.get_job(&job_id).unwrap().unwrap().efficiency.hint.is_none());
 }
 
@@ -490,7 +531,8 @@ fn missing_probe_requires_two_misses_after_grace_window() {
     assert_eq!(failed.status, "failed");
     assert!(failed.stop_pending);
     assert!(failed.alerts.contains(&"process_exited_without_marker".to_string()));
-    assert_eq!(h.notifier.count("job_failed"), 1);
+    h.engine.deliver_due_notifications(created + 130.0).unwrap();
+    assert_eq!(h.waker.count("job_failed"), 1);
 }
 
 #[test]

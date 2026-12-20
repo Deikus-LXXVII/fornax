@@ -1241,6 +1241,7 @@ fn mint_token() -> Result<String, ApiError> {
 fn stage_job(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, ApiError> {
     let drive_sources = string_list(body, "drive_sources")?;
     let shared_sources = string_list(body, "shared_drive_sources")?;
+    let preserve_shared = body.get("preserve_shared").and_then(Value::as_bool).unwrap_or(false);
     let ttl_sec = body.get("ttl_sec").and_then(Value::as_i64).unwrap_or(DEFAULT_TTL_SEC).clamp(MIN_TTL_SEC, MAX_TTL_SEC);
     for source in drive_sources.iter().chain(shared_sources.iter()) {
         validate_drive_path(source).map_err(|message| api_error(400, format!("{source:?}: {message}")))?;
@@ -1276,6 +1277,18 @@ fn stage_job(state: &RelayState, job_id: &str, body: &Value) -> Result<Value, Ap
         let output = run_rclone(state, &rclone_transfer_args(state, &remote_path, &destination.to_string_lossy()));
         if output.code != Some(0) {
             return Err(rclone_failure(&format!("rclone copy of shared {prefix:?}"), &output));
+        }
+    }
+    if preserve_shared && shared_prefixes.is_empty() {
+        let existing: Option<String> = state
+            .db()
+            .query_row("select shared_prefixes_json from jobs where job_id=?1", params![job_id], |row| row.get(0))
+            .optional()
+            .map_err(internal_error)?;
+        if let Some(raw) = existing {
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                shared_prefixes = parsed;
+            }
         }
     }
     let staging = build_manifest(state, job_id, "staging", &staging_dir, "", true)?;

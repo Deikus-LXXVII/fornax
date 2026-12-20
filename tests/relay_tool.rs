@@ -48,7 +48,8 @@ fn fixture(sessions: Vec<fornax::colab::LiveSession>) -> Fixture {
     config.relay_admin_token = ADMIN_TOKEN.to_string();
     let store = Arc::new(Store::open(&config.db_path()).unwrap());
     let colab = FakeColab::new(sessions);
-    let engine = Arc::new(Engine::new(config, colab.clone(), store, FakeNotifier::new(true)));
+    let t3_login = fornax::wake::MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let engine = Arc::new(Engine::new(config, colab.clone(), store, t3_login, FakeThreadWaker::new()));
     Fixture { relay, engine, colab, dir, worker }
 }
 

@@ -20,7 +20,7 @@ cd fornax
 
 | Name | Role |
 | --- | --- |
-| `fornax` | CLI: `capabilities`, `overview`, `usage`, `sessions`, `wait`, `launch`, `status`, `capacity`, `stop`, `serve`, `mcp`, `relay`, `update`, `doctor`, `setup-mcp`, `--version` |
+| `fornax` | CLI: `capabilities`, `overview`, `usage`, `sessions`, `wait`, `launch`, `status`, `capacity`, `stop`, `serve`, `mcp`, `t3-login`, `t3-status`, `t3-ping`, `relay`, `update`, `doctor`, `setup-mcp`, `--version` |
 | `fornax-mcp` | stdio MCP server (thin client of the daemon) |
 | `fornax-daemon` | background poller plus HTTP/SSE/Prometheus server and Unix socket |
 | `fornax-relay` | VPS transfer relay: worker listener for Colab VMs, admin listener for the agent host |
@@ -30,9 +30,9 @@ Prebuilt `macos-aarch64` and `linux-x86_64` binaries are attached to each GitHub
 ## What it does
 
 - **Capability guard.** Validates accelerators, `--high-mem` use, session names, regex patterns, and every MCP parameter before calling Colab. `high_mem=true` is valid only for `CPU`, `T4`, `A100`.
-- **GPU waiter and queue.** Ordered fallback with jittered backoff. `async_wait=true` queues up to 12 hours in the daemon and notifies you with a `gpu_allocated` webhook. Capacity history gives busyness, wait times, and the best UTC window per tier.
-- **Two-step allocation.** `fornax_wait_gpu` first returns a single-use `confirm_token`, hardware specs, and a checklist. The second call must repeat the same parameters with the token and a structured `preflight` (micro-batch, grad accumulation, expected VRAM, gradient checkpointing, precision, why not a smaller tier; or CPU workers and workload for CPU). Underusing an 80 to 96 GB GPU returns warnings and needs `acknowledge_underuse`. The `fornax wait` CLI is not gated.
-- **Always-finite auto-stop.** `auto_stop` VMs stop 2 minutes after a job ends, 7 minutes when the T3 Code webhook was delivered. `extend_auto_stop_sec` (60 to 1800) moves the deadline to `now + N`; there is no cancel. A server-side dead-man's switch releases an exited job's VM if your machine goes offline.
+- **GPU waiter and queue.** Ordered fallback with jittered backoff. `async_wait=true` queues up to 12 hours in the daemon and returns immediately. Pass optional `launch` (`fornax_launch_job` arguments without `session` and `preflight`) and the daemon launches the job automatically on allocation (new or reused session), installing the relay helper and token for an already-staged `artifacts.relay_job_id` without pulling Drive again. Fornax wakes the calling T3 thread on every event with `t3_thread_send(mode:"auto")`. Capacity history gives busyness, wait times, and the best UTC window per tier.
+- **Two-step allocation.** `fornax_wait_gpu` first returns a single-use `confirm_token`, hardware specs, and a checklist. The second call must repeat the same parameters (including `launch`) with the token and a structured `preflight` (micro-batch, grad accumulation, expected VRAM, gradient checkpointing, precision, why not a smaller tier; or CPU workers and workload for CPU). Underusing an 80 to 96 GB GPU returns warnings and needs `acknowledge_underuse`. The `fornax wait` CLI is not gated.
+- **Always-finite auto-stop.** `auto_stop` VMs stop 2 minutes after a job ends, 7 minutes when the job has a calling T3 thread and a valid T3 login. `extend_auto_stop_sec` (60 to 1800) moves the deadline to `now + N`; there is no cancel. A server-side dead-man's switch releases an exited job's VM if your machine goes offline.
 - **Watchdogs.** Idle detection, divergence detection (NaN, loss spike, plateau), and an advisory GPU efficiency advisor (`low_gpu_utilization`, `low_vram_underuse`, with `efficiency_hint` and concrete tuning steps). Only idle detection can stop a VM, and only for `auto_stop` jobs.
 - **Crash diagnosis and archive.** Failed jobs get a `diagnosis` (`cuda_oom`, `host_ram_oom`, `nan_gradient`, `missing_module`, `drive_mount_lost`, `disk_full`, `timeout`, `syntax_error`). Every finished job appends one scrubbed line to `$FORNAX_DATA_DIR/experiments/YYYY-MM.jsonl`.
 - **Token scrubbing.** All `colab` output is redacted before it is stored, logged, or returned.
@@ -60,13 +60,27 @@ fornax serve
 | `FORNAX_DATA_DIR` | State directory (default `~/.local/share/fornax`) |
 | `FORNAX_HOST`, `FORNAX_PORT` | Bind address (comma-separated hosts allowed) |
 | `FORNAX_TOKEN` or `FORNAX_USE_KEYCHAIN=1` | Bearer token (Keychain service `fornax-token`); non-loopback binds refuse to start without one unless `FORNAX_ALLOW_UNAUTH_REMOTE=1` |
-| `FORNAX_WEBHOOK_URL` | Local webhook URL; falls back to Keychain service `fornax-webhook`. Never stored, logged, or sent to a VM |
+| `T3CODE_THREAD_ID` | Read once by `fornax-mcp` and forwarded to the daemon so `fornax_wait_gpu` and `fornax_launch_job` wake the calling T3 thread |
 | `FORNAX_DEADMAN_SEC` | In-VM dead-man's switch heartbeat limit (default 2700, minimum 300) |
 | `FORNAX_COLAB_BIN` | Path to the `colab` CLI |
 
-### Webhook events
+### T3 thread wake-up
 
-`job_completed`, `job_failed`, `idle_job_detected`, `training_diverged`, `low_gpu_utilization`, `low_vram_underuse`, `auto_stop_warning`, `gpu_allocated`, `gpu_wait_timed_out`, `gpu_wait_failed`. Each is a compact JSON `POST` (5 s timeout, one retry) with `event`, `job_id` or `wait_id`, `session`, `status`, `accelerator`, `auto_stop_in_sec`, `alerts`, `diagnosis`, `last_line`.
+Fornax delivers events from the `agent_notifications` SQLite outbox on a single daemon sender thread through T3's MCP tool `t3_thread_send(mode:"auto")`. A running turn is steered and an idle thread starts a turn. Agents should keep working or end their turn after queueing a wait or launching a job, and never sleep on a timer.
+
+Authorize once with:
+
+```bash
+fornax t3-login            # optional: --origin http://127.0.0.1:3773
+fornax t3-status           # shows missing, expired, or valid with days left
+fornax t3-ping <thread-id> # sends one test wake-up message and prints delivery
+```
+
+`fornax t3-login` runs OAuth 2.0 authorization code flow with PKCE `S256` against the local T3 server (`/.well-known/oauth-authorization-server`), registers a public loopback client, saves one JSON item (`origin`, `client_id`, `access_token`, `expires_at`) in macOS Keychain under service `fornax-t3-mcp`, and prints only the expiry date and granted scope. Approve with `full-access` if you want Fornax to wake `full-access` threads.
+
+Retries run at 30 s, 2 min, and 10 min, then stop and retain `last_error`. While login is missing or expired, outbox rows stay pending. `fornax_overview` reports `t3_login` (`missing`, `expired`, or days left) and adds an attention item starting 3 days before expiry (and when missing or expired) asking to run `fornax t3-login`.
+
+Events: `gpu_allocated`, `gpu_wait_timed_out`, `gpu_wait_failed`, `job_completed`, `job_failed`, `job_session_lost`, `auto_stop_warning`, `idle_job_detected`, `low_gpu_utilization`, `low_vram_underuse`, `training_diverged`, `delivery_failed`. Each message has a `[fornax] <event>: <summary>` line, a `Next: <action>` line, and the compact JSON payload.
 
 ### HTTP API
 
