@@ -1,5 +1,8 @@
+use crate::capabilities::validate_proc_pattern;
 use crate::colab::rate_key;
+use crate::delivery::ArtifactSpec;
 use crate::errors::{CapabilityValidationError, ValidationResult};
+use crate::experiment_card::ExperimentMeta;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -22,6 +25,170 @@ pub fn is_cpu_only(tiers: &[String]) -> bool {
     tiers.iter().all(|tier| tier == "CPU")
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedLaunch {
+    pub name: String,
+    pub command: String,
+    pub progress_path: String,
+    pub log_path: String,
+    pub proc_pattern: String,
+    pub auto_stop: bool,
+    pub disable_idle_watchdog: bool,
+    pub artifacts: Option<Value>,
+    pub experiment: Option<Value>,
+}
+
+const QUEUED_LAUNCH_FIELDS: [&str; 9] = [
+    "name",
+    "command",
+    "progress_path",
+    "log_path",
+    "proc_pattern",
+    "auto_stop",
+    "disable_idle_watchdog",
+    "artifacts",
+    "experiment",
+];
+
+fn launch_error(code: &str, field: &str, requested: Value, allowed: Value, message: impl Into<String>) -> CapabilityValidationError {
+    let message = message.into();
+    CapabilityValidationError::new(code, message.clone(), field, requested, allowed, message)
+}
+
+fn optional_launch_string(map: &Map<String, Value>, key: &str, field_prefix: &str) -> ValidationResult<String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(launch_error(
+            "invalid_parameter_type",
+            &format!("{field_prefix}{key}"),
+            other.clone(),
+            json!("string"),
+            format!("{field_prefix}{key} must be a string"),
+        )),
+    }
+}
+
+fn required_launch_string(map: &Map<String, Value>, key: &str, field_prefix: &str) -> ValidationResult<String> {
+    match map.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) | None | Some(Value::Null) => Err(launch_error(
+            "invalid_parameter_value",
+            &format!("{field_prefix}{key}"),
+            map.get(key).cloned().unwrap_or(Value::Null),
+            json!("non-empty string"),
+            format!("{field_prefix}{key} must be a non-empty string"),
+        )),
+        Some(other) => Err(launch_error(
+            "invalid_parameter_type",
+            &format!("{field_prefix}{key}"),
+            other.clone(),
+            json!("string"),
+            format!("{field_prefix}{key} must be a string"),
+        )),
+    }
+}
+
+fn optional_launch_bool(map: &Map<String, Value>, key: &str, default: bool, field_prefix: &str) -> ValidationResult<bool> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(launch_error(
+            "invalid_parameter_type",
+            &format!("{field_prefix}{key}"),
+            other.clone(),
+            json!("boolean"),
+            format!("{field_prefix}{key} must be a boolean"),
+        )),
+    }
+}
+
+impl QueuedLaunch {
+    pub fn parse_value(raw: &Value) -> ValidationResult<QueuedLaunch> {
+        let Some(map) = raw.as_object() else {
+            return Err(launch_error(
+                "invalid_parameter_type",
+                "launch",
+                raw.clone(),
+                json!("object"),
+                "launch must be an object with fornax_launch_job fields excluding session and preflight",
+            ));
+        };
+        QueuedLaunch::parse_map(map, false)
+    }
+
+    pub fn parse_map(map: &Map<String, Value>, ignore_session_and_preflight: bool) -> ValidationResult<QueuedLaunch> {
+        let prefix = if ignore_session_and_preflight { "" } else { "launch." };
+        for key in map.keys() {
+            if ignore_session_and_preflight && matches!(key.as_str(), "session" | "preflight") {
+                continue;
+            }
+            if !QUEUED_LAUNCH_FIELDS.contains(&key.as_str()) {
+                return Err(launch_error(
+                    "unknown_parameter",
+                    &format!("{prefix}{key}"),
+                    json!(key),
+                    json!(QUEUED_LAUNCH_FIELDS),
+                    format!("unknown field '{prefix}{key}'"),
+                ));
+            }
+        }
+        let name = required_launch_string(map, "name", prefix)?.trim().to_string();
+        let command = required_launch_string(map, "command", prefix)?;
+        let progress_path = optional_launch_string(map, "progress_path", prefix)?;
+        let log_path = optional_launch_string(map, "log_path", prefix)?;
+        let proc_pattern = validate_proc_pattern(&optional_launch_string(map, "proc_pattern", prefix)?)?;
+        let auto_stop = optional_launch_bool(map, "auto_stop", true, prefix)?;
+        let disable_idle_watchdog = optional_launch_bool(map, "disable_idle_watchdog", false, prefix)?;
+        let artifacts = match map.get("artifacts") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(ArtifactSpec::parse(raw)?.to_json()),
+        };
+        let experiment = match map.get("experiment") {
+            None | Some(Value::Null) => None,
+            Some(raw) => {
+                let meta = ExperimentMeta::from_value(Some(raw))?;
+                meta.resolve_script_digest(&command)?;
+                Some(raw.clone())
+            }
+        };
+        Ok(QueuedLaunch {
+            name,
+            command,
+            progress_path,
+            log_path,
+            proc_pattern,
+            auto_stop,
+            disable_idle_watchdog,
+            artifacts,
+            experiment,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("name".to_string(), json!(self.name));
+        map.insert("command".to_string(), json!(self.command));
+        map.insert("progress_path".to_string(), json!(self.progress_path));
+        map.insert("log_path".to_string(), json!(self.log_path));
+        map.insert("proc_pattern".to_string(), json!(self.proc_pattern));
+        map.insert("auto_stop".to_string(), json!(self.auto_stop));
+        map.insert("disable_idle_watchdog".to_string(), json!(self.disable_idle_watchdog));
+        if let Some(artifacts) = &self.artifacts {
+            map.insert("artifacts".to_string(), artifacts.clone());
+        }
+        if let Some(experiment) = &self.experiment {
+            map.insert("experiment".to_string(), experiment.clone());
+        }
+        Value::Object(map)
+    }
+
+    pub fn from_stored(raw: &str) -> Option<QueuedLaunch> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        QueuedLaunch::parse_value(&value).ok()
+    }
+}
+
 pub fn request_hash(
     session: &str,
     tiers: &[String],
@@ -30,6 +197,18 @@ pub fn request_hash(
     max_wait_sec: i64,
     poll_interval_sec: i64,
 ) -> String {
+    request_hash_with_launch(session, tiers, high_mem, async_wait, max_wait_sec, poll_interval_sec, None)
+}
+
+pub fn request_hash_with_launch(
+    session: &str,
+    tiers: &[String],
+    high_mem: bool,
+    async_wait: bool,
+    max_wait_sec: i64,
+    poll_interval_sec: i64,
+    launch: Option<&QueuedLaunch>,
+) -> String {
     let canonical = json!({
         "session": session,
         "tiers": tiers,
@@ -37,6 +216,7 @@ pub fn request_hash(
         "async_wait": async_wait,
         "max_wait_sec": max_wait_sec,
         "poll_interval_sec": poll_interval_sec,
+        "launch": launch.map(QueuedLaunch::to_json),
     })
     .to_string();
     let digest = Sha256::digest(canonical.as_bytes());
@@ -387,6 +567,34 @@ mod tests {
         assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, true, 900, 45));
         assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, false, 43200, 45));
         assert_ne!(base, request_hash("s", &tiers(&["A100"]), false, false, 900, 60));
+        let launch = QueuedLaunch::parse_value(&json!({"name": "run", "command": "python train.py"})).unwrap();
+        assert_ne!(base, request_hash_with_launch("s", &tiers(&["A100"]), false, false, 900, 45, Some(&launch)));
+    }
+
+    #[test]
+    fn queued_launch_parser_rejects_session_preflight_and_bad_fields() {
+        let parsed = QueuedLaunch::parse_value(&json!({
+            "name": "sft",
+            "command": "python train.py",
+            "artifacts": {"relay_job_id": "r1", "output_dir": "/content/out", "drive_dest": "Colab-Jobs/p/r1"},
+        }))
+        .unwrap();
+        assert!(parsed.auto_stop);
+        assert!(!parsed.disable_idle_watchdog);
+        assert_eq!(QueuedLaunch::from_stored(&parsed.to_json().to_string()), Some(parsed));
+
+        for bad in [
+            json!({"session": "s1", "name": "a", "command": "b"}),
+            json!({"preflight": {}, "name": "a", "command": "b"}),
+            json!({"name": " ", "command": "b"}),
+            json!({"name": "a", "command": ""}),
+            json!({"name": "a", "command": "b", "proc_pattern": "(a+)+$"}),
+            json!({"name": "a", "command": "b", "artifacts": {"output_dir": "/out"}}),
+        ] {
+            assert!(QueuedLaunch::parse_value(&bad).is_err(), "{bad}");
+        }
+        let with_session = json!({"session": "s1", "preflight": {}, "name": "a", "command": "b"});
+        assert!(QueuedLaunch::parse_map(with_session.as_object().unwrap(), true).is_ok());
     }
 
     #[test]

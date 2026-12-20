@@ -1128,6 +1128,7 @@ fn job_and_delivery_rows_are_written_in_one_transaction() {
         disable_idle_watchdog: false,
         preflight: None,
         experiment: Some(json!({"experiment_id": "exp-tx"})),
+        notify_thread: None,
     };
     let kept = Store::open_in_memory().unwrap();
     kept.create_job_and_clear_stop_state(new_job(), Some(&spec), 1.0).unwrap();

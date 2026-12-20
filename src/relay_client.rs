@@ -285,6 +285,55 @@ fn install_on_vm(colab: &dyn Colab, session: &str, config_json: Option<&str>) ->
     }
 }
 
+pub fn install_staged_relay_on_session(
+    cfg: &Config,
+    colab: &dyn Colab,
+    session: &str,
+    relay_job_id: &str,
+) -> ToolResult<()> {
+    if cfg.relay_public_url.trim().is_empty() {
+        return Err(runtime("FORNAX_RELAY_PUBLIC_URL is not set"));
+    }
+    parse_relay_url(&cfg.relay_public_url).map_err(runtime)?;
+    let client = RelayClient::from_config(cfg).map_err(runtime)?;
+    let status = client.status(relay_job_id).map_err(runtime)?;
+    if status["revoked"].as_bool() != Some(false) {
+        return Err(runtime(format!("relay job '{relay_job_id}' is revoked or has no token; stage it again")));
+    }
+    let remaining = status["expires_at"]
+        .as_f64()
+        .map_or(0.0, |expires_at| expires_at - crate::util::now_ts());
+    if remaining < crate::delivery::MIN_RELAY_TOKEN_TTL_SEC {
+        return Err(runtime(format!(
+            "the relay token for '{relay_job_id}' expires in {} s, below the {} s minimum; stage it again with a longer ttl_sec",
+            remaining.max(0.0).round(),
+            crate::delivery::MIN_RELAY_TOKEN_TTL_SEC
+        )));
+    }
+    let ttl_sec = (remaining.round() as i64).clamp(MIN_TTL_SEC, MAX_TTL_SEC);
+    let staged = client
+        .stage(
+            relay_job_id,
+            &json!({
+                "drive_sources": [],
+                "shared_drive_sources": [],
+                "preserve_shared": true,
+                "ttl_sec": ttl_sec,
+            }),
+        )
+        .map_err(runtime)?;
+    let token = staged["token"].as_str().unwrap_or("");
+    if token.is_empty() {
+        return Err(runtime("relay stage response carried no token"));
+    }
+    let config_json = render_relay_config(cfg.relay_public_url.trim().trim_end_matches('/'), token, relay_job_id);
+    if let Err(error) = install_on_vm(colab, session, Some(&config_json)) {
+        let _ = client.revoke(relay_job_id);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn action_stage(cfg: &Config, colab: &dyn Colab, client: &RelayClient, args: &Map<String, Value>) -> ToolResult<Value> {
     let job_id = required_job_id(args)?;
     let session = text(args, "session").to_string();
