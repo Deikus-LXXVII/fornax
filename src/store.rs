@@ -559,15 +559,6 @@ impl NotificationRow {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct NewNotification<'a> {
-    pub thread: &'a str,
-    pub kind: &'a str,
-    pub wait_id: Option<&'a str>,
-    pub job_id: Option<&'a str>,
-    pub message: &'a str,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct NewJob {
     pub job_id: Option<String>,
@@ -1726,25 +1717,6 @@ impl Store {
             params![token, request_hash, now],
         )?;
         Ok(changed == 1)
-    }
-
-    pub fn enqueue_notification(&self, notification: NewNotification<'_>, now: f64) -> DbResult<NotificationRow> {
-        let conn = self.conn();
-        conn.execute(
-            "insert into agent_notifications(created_at, thread, kind, wait_id, job_id, message, attempts, next_attempt_at)
-             values(?,?,?,?,?,?,0,?)",
-            params![
-                now,
-                notification.thread,
-                notification.kind,
-                notification.wait_id,
-                notification.job_id,
-                notification.message,
-                now,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
     }
 
     #[allow(clippy::too_many_arguments)]
