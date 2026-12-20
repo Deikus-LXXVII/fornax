@@ -1486,3 +1486,70 @@ fn outbox_expires_undelivered_after_24h_and_prunes_delivered_and_expired_after_7
     assert!(!after_expired_prune.iter().any(|row| row.id == stale_undelivered.id));
     assert!(!after_expired_prune.iter().any(|row| row.id == recent_delivered.id));
 }
+
+struct UpdateDuringSendWaker {
+    store: Arc<Store>,
+    pending_update: Mutex<Option<(i64, Value)>>,
+    inner: Arc<FakeThreadWaker>,
+}
+
+impl ThreadWaker for UpdateDuringSendWaker {
+    fn wake(&self, thread: &NotifyThread, message: &str) -> Result<Delivery, WakeError> {
+        if let Some((id, payload)) = self.pending_update.lock().unwrap().take() {
+            self.store
+                .update_or_followup_wait_notification(
+                    id,
+                    TEST_THREAD_ID,
+                    fornax::events::EventKind::GpuAllocated,
+                    "w-race",
+                    &payload,
+                    50.0,
+                )
+                .unwrap();
+        }
+        self.inner.wake(thread, message)
+    }
+}
+
+#[test]
+fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
+    let dir = TempDir::new("send-race");
+    let cfg = Config::for_data_dir(dir.path.join("data"), "fake-colab");
+    let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
+    let allocated = json!({"event": "gpu_allocated", "wait_id": "w-race", "status": "allocated"});
+    let first = store
+        .enqueue_event_notification(
+            TEST_THREAD_ID,
+            fornax::events::EventKind::GpuAllocated,
+            Some("w-race"),
+            None,
+            &allocated,
+            40.0,
+            40.0,
+        )
+        .unwrap();
+    let launched = json!({"event": "gpu_allocated", "wait_id": "w-race", "status": "allocated", "job_id": "j-race"});
+    let inner = FakeThreadWaker::new();
+    let waker = Arc::new(UpdateDuringSendWaker {
+        store: store.clone(),
+        pending_update: Mutex::new(Some((first.id, launched))),
+        inner: inner.clone(),
+    });
+    let login = MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let engine = Engine::new(cfg, FakeColab::new(vec![]), store.clone(), login, waker);
+
+    assert_eq!(engine.deliver_due_notifications(50.0).unwrap().delivered, 1);
+    let rows = store.list_notifications().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].message, first.message);
+    assert!(rows[0].delivered_at.is_some());
+    assert!(rows[1].delivered_at.is_none());
+    assert_eq!(rows[1].wait_id.as_deref(), Some("w-race"));
+
+    assert_eq!(engine.deliver_due_notifications(51.0).unwrap().delivered, 1);
+    let calls = inner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].message, first.message);
+    assert!(calls[0].payload().get("job_id").is_none());
+    assert_eq!(calls[1].payload()["job_id"], "j-race");
+}

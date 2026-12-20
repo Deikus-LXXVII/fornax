@@ -7,7 +7,7 @@ use crate::util::{ensure_private_dir, random_hex, set_private_file, truncate_cha
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -644,6 +644,7 @@ pub enum ConfirmationFailure {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    claimed_notifications: Mutex<HashSet<i64>>,
     db_path: PathBuf,
 }
 
@@ -740,6 +741,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL").map_err(|error| error.to_string())?;
         let store = Store {
             conn: Mutex::new(conn),
+            claimed_notifications: Mutex::new(HashSet::new()),
             db_path: db_path.to_path_buf(),
         };
         store.init_schema().map_err(|error| format!("schema migration failed: {error}"))?;
@@ -750,6 +752,7 @@ impl Store {
         let conn = Connection::open_in_memory().map_err(|error| error.to_string())?;
         let store = Store {
             conn: Mutex::new(conn),
+            claimed_notifications: Mutex::new(HashSet::new()),
             db_path: PathBuf::from(":memory:"),
         };
         store.init_schema().map_err(|error| error.to_string())?;
@@ -762,6 +765,10 @@ impl Store {
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn claimed_notifications(&self) -> MutexGuard<'_, HashSet<i64>> {
+        self.claimed_notifications.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn init_schema(&self) -> DbResult<()> {
@@ -1659,11 +1666,15 @@ impl Store {
     ) -> DbResult<NotificationRow> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let message = crate::events::render_event(notification_id, kind, payload);
-        let updated = tx.execute(
-            "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
-            params![message, now, notification_id],
-        )?;
+        let updated = if self.claimed_notifications().contains(&notification_id) {
+            0
+        } else {
+            let message = crate::events::render_event(notification_id, kind, payload);
+            tx.execute(
+                "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
+                params![message, now, notification_id],
+            )?
+        };
         let row = if updated == 1 {
             tx.query_row("select * from agent_notifications where id=?", [notification_id], NotificationRow::from_row)?
         } else {
@@ -1805,8 +1816,25 @@ impl Store {
             )
     }
 
+    pub fn claim_notification(&self, id: i64) -> DbResult<Option<NotificationRow>> {
+        let conn = self.conn();
+        let row = conn
+            .query_row(
+                "select * from agent_notifications where id=? and delivered_at is null and expired_at is null and next_attempt_at is not null",
+                [id],
+                NotificationRow::from_row,
+            )
+            .optional()?;
+        if row.is_some() {
+            self.claimed_notifications().insert(id);
+        }
+        Ok(row)
+    }
+
     pub fn mark_notification_delivered(&self, id: i64, delivery: crate::wake::Delivery, now: f64) -> DbResult<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        self.claimed_notifications().remove(&id);
+        conn.execute(
             "update agent_notifications set attempts=attempts+1, next_attempt_at=null, delivered_at=?, delivery=?, last_error=null where id=?",
             params![now, delivery.as_str(), id],
         )?;
@@ -1814,7 +1842,9 @@ impl Store {
     }
 
     pub fn record_notification_waiting_for_login(&self, id: i64, error: &str) -> DbResult<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        self.claimed_notifications().remove(&id);
+        conn.execute(
             "update agent_notifications set last_error=? where id=?",
             params![error, id],
         )?;
@@ -1823,6 +1853,7 @@ impl Store {
 
     pub fn record_notification_failure(&self, id: i64, error: &str, now: f64) -> DbResult<Option<Option<f64>>> {
         let conn = self.conn();
+        self.claimed_notifications().remove(&id);
         let previous: Option<i64> = conn
             .query_row(
                 "select attempts from agent_notifications where id=? and delivered_at is null and expired_at is null",

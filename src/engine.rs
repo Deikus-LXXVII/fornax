@@ -605,7 +605,10 @@ impl Engine {
         let _guard = self.notification_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.store.maintain_notifications(now)?;
         let mut outcome = DeliveryBatchOutcome::default();
-        for row in self.store.due_notifications(now)? {
+        for due in self.store.due_notifications(now)? {
+            let Some(row) = self.store.claim_notification(due.id)? else {
+                continue;
+            };
             let thread = match NotifyThread::parse(&row.thread) {
                 Ok(parsed) => parsed,
                 Err(error) => {
