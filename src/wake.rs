@@ -216,8 +216,6 @@ struct KeychainCacheState {
     entry: Option<CachedT3Login>,
     mutations: u64,
     refreshing: bool,
-    completed_refreshes: u64,
-    last_refresh: Option<T3Login>,
     waiters: usize,
 }
 
@@ -285,23 +283,6 @@ impl KeychainT3LoginStore {
         self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn wait_for_refresh(&self, mut state: std::sync::MutexGuard<'_, KeychainCacheState>) -> Option<T3Login> {
-        let awaited = state.completed_refreshes;
-        state.waiters += 1;
-        let (mut state, _) = self
-            .refreshed
-            .wait_timeout_while(state, KEYCHAIN_REFRESH_WAIT, |pending| {
-                pending.refreshing && pending.completed_refreshes == awaited
-            })
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.waiters -= 1;
-        if state.completed_refreshes != awaited {
-            state.last_refresh.clone()
-        } else {
-            state.entry.as_ref().and_then(|cached| cached.login.clone())
-        }
-    }
-
     #[cfg(test)]
     fn refresh_waiters(&self) -> usize {
         self.cache_state().waiters
@@ -335,15 +316,29 @@ impl Default for KeychainT3LoginStore {
 
 impl T3LoginStore for KeychainT3LoginStore {
     fn load(&self) -> Option<T3Login> {
+        let wait_deadline = Instant::now() + KEYCHAIN_REFRESH_WAIT;
         let mut state = self.cache_state();
-        if let Some(cached) = state.entry.as_ref() {
-            let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
-            if cached.fetched_at.elapsed() < ttl || state.refreshing {
-                return cached.login.clone();
+        loop {
+            if let Some(cached) = state.entry.as_ref() {
+                let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
+                if cached.fetched_at.elapsed() < ttl || state.refreshing {
+                    return cached.login.clone();
+                }
             }
-        }
-        if state.refreshing {
-            return self.wait_for_refresh(state);
+            if !state.refreshing {
+                break;
+            }
+            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            state.waiters += 1;
+            state = self
+                .refreshed
+                .wait_timeout_while(state, remaining, |pending| pending.refreshing)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            state.waiters -= 1;
         }
         state.refreshing = true;
         let mut mutations = state.mutations;
@@ -361,8 +356,6 @@ impl T3LoginStore for KeychainT3LoginStore {
             }
             mutations = state.mutations;
         };
-        state.last_refresh = resolved.clone();
-        state.completed_refreshes = state.completed_refreshes.wrapping_add(1);
         state.refreshing = false;
         refresh_guard.finished = true;
         drop(state);
@@ -399,7 +392,6 @@ impl T3LoginStore for KeychainT3LoginStore {
         let mut state = self.cache_state();
         state.mutations = state.mutations.wrapping_add(1);
         state.entry = None;
-        state.last_refresh = None;
     }
 }
 
@@ -1386,14 +1378,17 @@ mod tests {
         assert_eq!(find_calls.load(std::sync::atomic::Ordering::SeqCst), finds_before_cached_load);
     }
 
-    fn keychain_store_with_missing_item(service: &str) -> Arc<KeychainT3LoginStore> {
+    fn keychain_store_holding(service: &str, item: Option<&T3Login>) -> Arc<KeychainT3LoginStore> {
+        let encoded = item.map(|login| login.to_json().to_string());
         Arc::new(KeychainT3LoginStore::with_runner(
             service,
-            Arc::new(|args, _stdin, _timeout| {
+            Arc::new(move |args, _stdin, _timeout| {
                 if args.first().map(String::as_str) == Some("-i") {
-                    crate::util::RunOutput { code: Some(0), ..Default::default() }
-                } else {
-                    crate::util::RunOutput { code: Some(44), ..Default::default() }
+                    return crate::util::RunOutput { code: Some(0), ..Default::default() };
+                }
+                match &encoded {
+                    Some(stdout) => crate::util::RunOutput { code: Some(0), stdout: stdout.clone(), ..Default::default() },
+                    None => crate::util::RunOutput { code: Some(44), ..Default::default() },
                 }
             }),
         ))
@@ -1410,14 +1405,10 @@ mod tests {
     fn record_refresh_result_keeping_waiters_asleep(store: &KeychainT3LoginStore, login: &T3Login) {
         let mut state = store.cache_state();
         state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
-        state.last_refresh = Some(login.clone());
     }
 
     fn wake_refresh_waiters(store: &KeychainT3LoginStore) {
-        let mut state = store.cache_state();
-        state.completed_refreshes = state.completed_refreshes.wrapping_add(1);
-        state.refreshing = false;
-        drop(state);
+        store.cache_state().refreshing = false;
         store.refreshed.notify_all();
     }
 
@@ -1429,7 +1420,7 @@ mod tests {
             access_token: "tok-rejected".to_string(),
             expires_at: 2_000_000_000.0,
         };
-        let store = keychain_store_with_missing_item("test-fornax-invalidate-after-refresh");
+        let store = keychain_store_holding("test-fornax-invalidate-after-refresh", None);
         let waiter = start_waiter_on_unfinished_refresh(&store);
 
         record_refresh_result_keeping_waiters_asleep(&store, &rejected);
@@ -1437,6 +1428,25 @@ mod tests {
         wake_refresh_waiters(&store);
 
         assert_eq!(waiter.join().unwrap(), None);
+    }
+
+    #[test]
+    fn keychain_waiter_returns_a_login_saved_after_the_refresh() {
+        let stale = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-stale".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let fresh = T3Login { access_token: "tok-fresh".to_string(), ..stale.clone() };
+        let store = keychain_store_holding("test-fornax-save-after-refresh", Some(&fresh));
+        let waiter = start_waiter_on_unfinished_refresh(&store);
+
+        record_refresh_result_keeping_waiters_asleep(&store, &stale);
+        assert!(store.save(&fresh).is_ok());
+        wake_refresh_waiters(&store);
+
+        assert_eq!(waiter.join().unwrap(), Some(fresh));
     }
 
     #[test]
