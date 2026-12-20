@@ -13,8 +13,12 @@ use crate::relay_server::run_from_env as run_relay_server;
 use crate::runtime::build_engine;
 use crate::tools::run_sync_wait;
 use crate::updater;
-use crate::util::{now_ts, which};
+use crate::util::{iso_utc, now_ts, which};
 use crate::waiter::ensure_runtime_request_valid;
+use crate::wake::{
+    open_url_in_browser, run_t3_login_with, KeychainT3LoginStore, NotifyThread, T3LoginState,
+    T3LoginStore, T3McpWaker, ThreadWaker, DEFAULT_T3_ORIGIN, T3_LOGIN_TIMEOUT,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -40,6 +44,9 @@ Commands:
   update [--check] [--yes]        check or apply a GitHub Release update
   doctor                          check colab CLI readiness
   setup-mcp [--client generic|claude|codex] [--json]
+  t3-login [--origin URL]         authorize T3 MCP wake-up and save token in Keychain
+  t3-status                       show T3 login state and days left
+  t3-ping <thread>                send one test wake-up message to a T3 thread
   relay serve                     run the VPS transfer relay (same as fornax-relay)
   relay health|status|cleanup|revoke [--job-id ID]
   relay stage --job-id ID [--drive-source P]... [--shared-source P]... [--ttl SEC] [--session NAME] [--print-token]
@@ -240,6 +247,9 @@ fn execute(command: &str, args: &Args, cfg: &Config) -> Result<i32, i32> {
             Ok(0)
         }
         "relay" => relay_command(args, cfg),
+        "t3-login" => t3_login_command(args),
+        "t3-status" => t3_status_command(),
+        "t3-ping" => t3_ping_command(args),
         "setup-mcp" => {
             let command_path = which("fornax-mcp")
                 .map(|path| json!({"command": path.display().to_string(), "args": []}))
@@ -354,6 +364,7 @@ fn launch_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
         preflight: None,
         artifacts,
         experiment: None,
+        notify_thread: None,
     };
     let socket = cfg.socket_path();
     if ipc::daemon_running(&socket) {
@@ -480,6 +491,51 @@ fn relay_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
     let result = run_action(cfg, &colab, &arguments).map_err(fail_tool)?;
     print_json(&result);
     Ok(0)
+}
+
+fn t3_login_command(args: &Args) -> Result<i32, i32> {
+    let origin = args.value(&["--origin"]).unwrap_or_else(|| DEFAULT_T3_ORIGIN.to_string());
+    let store = KeychainT3LoginStore::new();
+    match run_t3_login_with(&origin, &store, T3_LOGIN_TIMEOUT, now_ts(), &open_url_in_browser) {
+        Ok(outcome) => {
+            print_json(&json!({
+                "expires_at": iso_utc(outcome.expires_at),
+                "scope": outcome.scope,
+            }));
+            Ok(0)
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            Err(1)
+        }
+    }
+}
+
+fn t3_status_command() -> Result<i32, i32> {
+    let store = KeychainT3LoginStore::new();
+    let login = store.load();
+    let state = T3LoginState::from_login(login.as_ref(), now_ts());
+    print_json(&state.status_json());
+    Ok(0)
+}
+
+fn t3_ping_command(args: &Args) -> Result<i32, i32> {
+    let Some(raw_thread) = args.items.first() else {
+        return Err(usage_error("t3-ping requires <thread>"));
+    };
+    let thread = NotifyThread::parse(raw_thread).map_err(|message| usage_error(&message))?;
+    let store = Arc::new(KeychainT3LoginStore::new());
+    let waker = T3McpWaker::new(store);
+    match waker.wake(&thread, "[fornax] ping: test wake-up from fornax t3-ping") {
+        Ok(delivery) => {
+            print_json(&json!({"thread": thread.as_str(), "delivery": delivery.as_str()}));
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {}", error.summary());
+            Err(1)
+        }
+    }
 }
 
 fn write_helper_file(output: &str) -> Result<(), i32> {

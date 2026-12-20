@@ -7,7 +7,6 @@ pub const GPU_FALLBACK_ORDER: [&str; 6] = ["H100", "G4", "A100", "L4", "T4", "CP
 pub const DEFAULT_PORT: u16 = 8765;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "fornax-token";
-pub const WEBHOOK_KEYCHAIN_SERVICE: &str = "fornax-webhook";
 pub const T3_LOGIN_KEYCHAIN_SERVICE: &str = "fornax-t3-mcp";
 pub const RELAY_ADMIN_KEYCHAIN_SERVICE: &str = "fornax-relay-admin";
 const KEYCHAIN_HIT_TTL: Duration = Duration::from_secs(300);

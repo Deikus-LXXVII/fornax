@@ -9,21 +9,23 @@ use crate::efficiency::{
     NOTIFIED_LOW_VRAM, WARMUP_SEC,
 };
 use crate::errors::{ToolError, ToolResult};
+use crate::events::{render_event, EventKind};
 use crate::experiment_card::{finished_card, launch_context, merge_card_into_record, ExperimentMeta};
 use crate::experiments::append_experiment;
-use crate::preflight::validate_preflight;
+use crate::preflight::{validate_preflight, QueuedLaunch};
+use crate::relay_client::install_staged_relay_on_session;
 use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
 use crate::scrub::scrub_colab_output;
-use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
+use crate::store::{Activity, Job, NewJob, NewNotification, Store, Transition, WaitRow};
 use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
 use crate::util::{iso_utc, now_ts, random_hex, stable_hash, truncate_chars};
 use crate::waiter::{
     attempt_tier, existing_session_result, queue_failure_message, AttemptContext,
 };
+use crate::wake::{NotifyThread, T3LoginState, T3LoginStore, ThreadWaker, WakeError};
 use crate::watchdog::{
     detect_divergence, is_low_load, push_loss_point, VmKind, IDLE_STARTUP_GRACE_SEC, IDLE_WINDOW_SEC,
 };
-use crate::webhook::Notifier;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -40,7 +42,6 @@ pub const EXTEND_MIN_SEC: i64 = 60;
 pub const EXTEND_MAX_SEC: i64 = 1800;
 pub const EXTEND_WARN_THRESHOLD_SEC: i64 = 300;
 pub const WARNING_LEAD_SEC: f64 = 300.0;
-const WARNING_RETRY_COOLDOWN_SEC: f64 = 30.0;
 
 pub const AUTO_STOP_DISABLED_WARNING: &str =
     "auto_stop=false: the VM keeps billing compute units until you call fornax_stop_session; fornax will not stop it after this job.";
@@ -132,7 +133,6 @@ impl Waker {
 struct PollState {
     last_usage_ts: f64,
     last_probe: HashMap<String, f64>,
-    last_warning_attempt: HashMap<String, f64>,
     last_probe_failure: HashMap<String, String>,
 }
 
@@ -149,16 +149,26 @@ pub struct LaunchArgs {
     pub preflight: Option<Value>,
     pub artifacts: Option<Value>,
     pub experiment: Option<Value>,
+    pub notify_thread: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryBatchOutcome {
+    pub delivered: usize,
+    pub failed: usize,
+    pub waiting_for_login: bool,
 }
 
 pub struct Engine {
     pub cfg: Config,
     pub colab: Arc<dyn Colab>,
     pub store: Arc<Store>,
-    pub notifier: Arc<dyn Notifier>,
+    pub t3_login_store: Arc<dyn T3LoginStore>,
+    pub thread_waker: Arc<dyn ThreadWaker>,
     pub waker: Arc<Waker>,
     pub queue_waker: Arc<Waker>,
     pub delivery_waker: Arc<Waker>,
+    pub notification_waker: Arc<Waker>,
     poll_state: Mutex<PollState>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     last_poll: Mutex<Value>,
@@ -167,6 +177,7 @@ pub struct Engine {
     pub(crate) relay_reconcile_at: Mutex<f64>,
     pub(crate) delivery_elapsed_source: crate::delivery::ElapsedSource,
     artifact_launch_lock: Mutex<()>,
+    notification_lock: Mutex<()>,
     journal_write_failures: AtomicU64,
 }
 
@@ -226,15 +237,23 @@ fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Re
 }
 
 impl Engine {
-    pub fn new(cfg: Config, colab: Arc<dyn Colab>, store: Arc<Store>, notifier: Arc<dyn Notifier>) -> Engine {
+    pub fn new(
+        cfg: Config,
+        colab: Arc<dyn Colab>,
+        store: Arc<Store>,
+        t3_login_store: Arc<dyn T3LoginStore>,
+        thread_waker: Arc<dyn ThreadWaker>,
+    ) -> Engine {
         Engine {
             cfg,
             colab,
             store,
-            notifier,
+            t3_login_store,
+            thread_waker,
             waker: Arc::new(Waker::default()),
             queue_waker: Arc::new(Waker::default()),
             delivery_waker: Arc::new(Waker::default()),
+            notification_waker: Arc::new(Waker::default()),
             poll_state: Mutex::new(PollState::default()),
             session_locks: Mutex::new(HashMap::new()),
             last_poll: Mutex::new(json!({"ts": null, "result": null, "error": null})),
@@ -243,8 +262,18 @@ impl Engine {
             relay_reconcile_at: Mutex::new(0.0),
             delivery_elapsed_source: crate::delivery::real_elapsed_source(),
             artifact_launch_lock: Mutex::new(()),
+            notification_lock: Mutex::new(()),
             journal_write_failures: AtomicU64::new(0),
         }
+    }
+
+    pub fn t3_login_state(&self, now: f64) -> T3LoginState {
+        let login = self.t3_login_store.load();
+        T3LoginState::from_login(login.as_ref(), now)
+    }
+
+    pub fn can_wake_thread(&self, thread: Option<&str>, now: f64) -> bool {
+        thread.is_some() && self.t3_login_state(now).is_valid()
     }
 
     pub fn with_delivery_elapsed_source(mut self, source: crate::delivery::ElapsedSource) -> Engine {
@@ -339,7 +368,7 @@ impl Engine {
 
         let mut probes: HashMap<String, VmProbe> = HashMap::new();
         let mut auto_stopped: Vec<String> = Vec::new();
-        let mut webhooks_sent = 0usize;
+        let mut notifications_queued = 0usize;
 
         if sessions_ok {
             for session in live_active.iter().filter(|session| !session.is_orphan()) {
@@ -387,12 +416,12 @@ impl Engine {
                 let vm_probe = probes.get(&job.session_name);
                 let job_probe = vm_probe.and_then(|vm| vm.jobs.get(&job.job_id));
                 if let Some(update) = self.store.update_job_from_probe(&job.job_id, job_probe, session_alive, now)? {
-                    webhooks_sent += self.after_update(update.job, update.transition, vm_probe, now)?;
+                    notifications_queued += self.after_update(update.job, update.transition, vm_probe, now)?;
                 }
             }
 
             self.store.ensure_pending_deadlines(now)?;
-            webhooks_sent += self.send_stop_warnings(state, now)?;
+            notifications_queued += self.send_stop_warnings(now)?;
 
             let mut due_sessions: Vec<String> = Vec::new();
             for session_name in self.store.stop_candidate_sessions()? {
@@ -429,7 +458,7 @@ impl Engine {
             "probed_sessions": probes.len(),
             "active_jobs": running_jobs.len(),
             "auto_stopped": auto_stopped,
-            "webhooks_sent": webhooks_sent,
+            "notifications_queued": notifications_queued,
         }))
     }
 
@@ -453,11 +482,12 @@ impl Engine {
             }
         }
         match transition {
-            Some(Transition::Completed) => self.handle_finished(job, "job_completed", now),
-            Some(Transition::Failed) => self.handle_finished(job, "job_failed", now),
+            Some(Transition::Completed) => self.handle_finished(job, EventKind::JobCompleted, now),
+            Some(Transition::Failed) => self.handle_finished(job, EventKind::JobFailed, now),
             Some(Transition::SessionLost) => {
+                let queued = self.enqueue_job_event(&job, EventKind::JobSessionLost, None, Vec::new(), now)?;
                 self.archive_job(&job, "job_session_lost", now);
-                Ok(0)
+                Ok(usize::from(queued))
             }
             None if job.status == "running" => self.run_watchdogs(job, vm_probe, now),
             None => Ok(0),
@@ -501,32 +531,118 @@ impl Engine {
         compact_payload(entries)
     }
 
-    fn notify_job(&self, job: &Job, event: &str, auto_stop_in: Option<f64>, extra: Vec<(&str, Value)>) -> bool {
-        self.notifier.notify(&self.job_payload(job, event, auto_stop_in, extra))
+    pub(crate) fn enqueue_job_event(
+        &self,
+        job: &Job,
+        kind: EventKind,
+        auto_stop_in: Option<f64>,
+        extra: Vec<(&str, Value)>,
+        now: f64,
+    ) -> ToolResult<bool> {
+        let Some(thread) = job.notify_thread.as_deref() else {
+            return Ok(false);
+        };
+        let payload = self.job_payload(job, kind.name(), auto_stop_in, extra);
+        let message = render_event(kind, &payload);
+        self.store.enqueue_notification(
+            NewNotification {
+                thread,
+                kind: kind.name(),
+                wait_id: None,
+                job_id: Some(&job.job_id),
+                message: &message,
+            },
+            now,
+        )?;
+        self.notification_waker.wake();
+        Ok(true)
     }
 
-    fn handle_finished(&self, mut job: Job, event: &str, now: f64) -> ToolResult<usize> {
-        if event == "job_failed" {
+    fn enqueue_wait_event(&self, wait: &WaitRow, kind: EventKind, payload: &Value, now: f64) -> ToolResult<bool> {
+        let Some(thread) = wait.notify_thread.as_deref() else {
+            return Ok(false);
+        };
+        let message = render_event(kind, payload);
+        self.store.enqueue_notification(
+            NewNotification {
+                thread,
+                kind: kind.name(),
+                wait_id: Some(&wait.wait_id),
+                job_id: None,
+                message: &message,
+            },
+            now,
+        )?;
+        self.notification_waker.wake();
+        Ok(true)
+    }
+
+    pub fn deliver_due_notifications(&self, now: f64) -> ToolResult<DeliveryBatchOutcome> {
+        let _guard = self.notification_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut outcome = DeliveryBatchOutcome::default();
+        for row in self.store.due_notifications(now)? {
+            let thread = match NotifyThread::parse(&row.thread) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.store.record_notification_failure(row.id, &error, now)?;
+                    outcome.failed += 1;
+                    continue;
+                }
+            };
+            match self.thread_waker.wake(&thread, &row.message) {
+                Ok(delivery) => {
+                    self.store.mark_notification_delivered(row.id, delivery, now)?;
+                    if let Some(job_id) = &row.job_id {
+                        self.store.mark_job_notified(job_id, &row.kind, now)?;
+                    }
+                    outcome.delivered += 1;
+                }
+                Err(error @ (WakeError::LoginMissing | WakeError::LoginExpired)) => {
+                    self.store.record_notification_waiting_for_login(row.id, &error.summary())?;
+                    outcome.waiting_for_login = true;
+                    break;
+                }
+                Err(error) => {
+                    self.store.record_notification_failure(row.id, &error.summary(), now)?;
+                    outcome.failed += 1;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub fn next_notification_wait(&self, now: f64, waiting_for_login: bool) -> Duration {
+        if waiting_for_login {
+            return Duration::from_secs(15);
+        }
+        match self.store.next_notification_at().ok().flatten() {
+            Some(next) => Duration::from_secs_f64((next - now).clamp(1.0, 60.0)),
+            None => Duration::from_secs(60),
+        }
+    }
+
+    fn handle_finished(&self, mut job: Job, kind: EventKind, now: f64) -> ToolResult<usize> {
+        let event = kind.name();
+        if kind == EventKind::JobFailed {
             let diagnosis = diagnose(&job.log_tail, &job.alerts);
             if let Some(found) = &diagnosis {
                 self.store.set_job_diagnosis(&job.job_id, found)?;
             }
             job.diagnosis = diagnosis;
         }
-        let auto_stop_in = job.auto_stop.then_some(EXTENDED_GRACE_SEC);
-        let delivered = self.notify_job(&job, event, auto_stop_in, Vec::new());
-        if delivered {
-            self.store.mark_job_webhook(&job.job_id, event, now)?;
-            if job.auto_stop {
-                self.store
-                    .set_job_stop(&job.job_id, true, Some(now + EXTENDED_GRACE_SEC), false, None)?;
-            }
+        let will_wake = self.can_wake_thread(job.notify_thread.as_deref(), now);
+        let grace = if will_wake { EXTENDED_GRACE_SEC } else { BASE_GRACE_SEC };
+        let auto_stop_in = job.auto_stop.then_some(grace);
+        let queued = self.enqueue_job_event(&job, kind, auto_stop_in, Vec::new(), now)?;
+        if will_wake && job.auto_stop {
+            self.store
+                .set_job_stop(&job.job_id, true, Some(now + EXTENDED_GRACE_SEC), false, None)?;
         }
         if let Some(refreshed) = self.store.get_job(&job.job_id)? {
             job = refreshed;
         }
         self.archive_job(&job, event, now);
-        Ok(usize::from(delivered))
+        Ok(usize::from(queued))
     }
 
     fn snapshot_usage_after(&self, finished_at: f64, now: f64) {
@@ -577,24 +693,16 @@ impl Engine {
         }
     }
 
-    fn send_stop_warnings(&self, state: &mut PollState, now: f64) -> ToolResult<usize> {
-        let mut sent = 0;
+    fn send_stop_warnings(&self, now: f64) -> ToolResult<usize> {
+        let mut queued = 0;
         for job in self.store.jobs_needing_warning(now)? {
-            if let Some(&last_attempt) = state.last_warning_attempt.get(&job.job_id) {
-                if (now - last_attempt) < WARNING_RETRY_COOLDOWN_SEC {
-                    continue;
-                }
-            }
             let remaining = job.stop_after_ts.map(|deadline| (deadline - now).max(0.0).round());
-            if self.notify_job(&job, "auto_stop_warning", remaining, Vec::new()) {
-                sent += 1;
-                state.last_warning_attempt.remove(&job.job_id);
+            if self.enqueue_job_event(&job, EventKind::AutoStopWarning, remaining, Vec::new(), now)? {
+                queued += 1;
                 self.store.mark_warned(&job.job_id, now)?;
-            } else {
-                state.last_warning_attempt.insert(job.job_id.clone(), now);
             }
         }
-        Ok(sent)
+        Ok(queued)
     }
 
     fn vm_kind(&self, accelerator: &str, vm: &VmProbe) -> VmKind {
@@ -682,21 +790,16 @@ impl Engine {
         }
         job.alerts.push("idle_job_detected".to_string());
         *changed = true;
+        let will_wake = self.can_wake_thread(job.notify_thread.as_deref(), now);
+        let grace = if will_wake { EXTENDED_GRACE_SEC } else { BASE_GRACE_SEC };
         if job.auto_stop {
             self.store
-                .set_job_stop(&job.job_id, true, Some(now + BASE_GRACE_SEC), false, None)?;
+                .set_job_stop(&job.job_id, true, Some(now + grace), false, None)?;
             job.stop_pending = true;
         }
-        let auto_stop_in = job.auto_stop.then_some(EXTENDED_GRACE_SEC);
-        let delivered = self.notify_job(job, "idle_job_detected", auto_stop_in, Vec::new());
-        if delivered {
-            self.store.mark_job_webhook(&job.job_id, "idle_job_detected", now)?;
-            if job.auto_stop {
-                self.store
-                    .set_job_stop(&job.job_id, true, Some(now + EXTENDED_GRACE_SEC), false, None)?;
-            }
-        }
-        Ok(usize::from(delivered))
+        let auto_stop_in = job.auto_stop.then_some(grace);
+        let queued = self.enqueue_job_event(job, EventKind::IdleJobDetected, auto_stop_in, Vec::new(), now)?;
+        Ok(usize::from(queued))
     }
 
     fn watch_efficiency(
@@ -725,7 +828,10 @@ impl Engine {
         };
         job.efficiency.hint = Some(detection.hint.clone());
         let mut sent = 0;
-        for (alert, bit) in [(ALERT_LOW_GPU, NOTIFIED_LOW_GPU), (ALERT_LOW_VRAM, NOTIFIED_LOW_VRAM)] {
+        for (alert, bit, kind) in [
+            (ALERT_LOW_GPU, NOTIFIED_LOW_GPU, EventKind::LowGpuUtilization),
+            (ALERT_LOW_VRAM, NOTIFIED_LOW_VRAM, EventKind::LowVramUnderuse),
+        ] {
             if !detection.alerts.contains(&alert) {
                 continue;
             }
@@ -734,13 +840,10 @@ impl Engine {
             }
             if job.efficiency_notified & bit == 0 {
                 job.efficiency_notified |= bit;
-                let delivered = self.notify_job(
-                    job,
-                    alert,
-                    None,
-                    vec![("efficiency_hint", detection.hint.clone())],
-                );
-                sent += usize::from(delivered);
+                let queued = self
+                    .enqueue_job_event(job, kind, None, vec![("efficiency_hint", detection.hint.clone())], now)
+                    .unwrap_or(false);
+                sent += usize::from(queued);
             }
         }
         sent
@@ -765,11 +868,10 @@ impl Engine {
             job.alerts.push("training_diverged".to_string());
         }
         *changed = true;
-        let delivered = self.notify_job(job, "training_diverged", None, vec![("reason", json!(reason.as_str()))]);
-        if delivered {
-            let _ = self.store.mark_job_webhook(&job.job_id, "training_diverged", now);
-        }
-        usize::from(delivered)
+        let queued = self
+            .enqueue_job_event(job, EventKind::TrainingDiverged, None, vec![("reason", json!(reason.as_str()))], now)
+            .unwrap_or(false);
+        usize::from(queued)
     }
 
     pub fn verify_active_session(&self, session: &str) -> ToolResult<String> {
@@ -858,7 +960,7 @@ impl Engine {
                 disable_idle_watchdog: args.disable_idle_watchdog,
                 preflight: validated_preflight,
                 experiment: Some(experiment_context),
-                notify_thread: None,
+                notify_thread: args.notify_thread,
             },
             artifact_spec.as_ref(),
             now_ts(),
@@ -930,6 +1032,27 @@ impl Engine {
         poll_interval_sec: i64,
         now: f64,
     ) -> ToolResult<Value> {
+        self.enqueue_wait_with_launch(session, tiers, high_mem, max_wait_sec, poll_interval_sec, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_wait_with_launch(
+        &self,
+        session: &str,
+        tiers: &[String],
+        high_mem: bool,
+        max_wait_sec: i64,
+        poll_interval_sec: i64,
+        notify_thread: Option<&str>,
+        launch: Option<&QueuedLaunch>,
+        preflight: Option<&Value>,
+        now: f64,
+    ) -> ToolResult<Value> {
+        let message = if notify_thread.is_some() {
+            "Queued. Fornax will send a message to your thread on each event. Keep working or end your turn; never sleep on a timer."
+        } else {
+            "Queued without a T3 thread id (T3CODE_THREAD_ID was unset). Check fornax_overview or fornax_job_status later; never sleep on a timer."
+        };
         if let Some(existing) = self.store.find_queued_wait_for_session(session)? {
             return Ok(json!({
                 "queued": true,
@@ -937,11 +1060,22 @@ impl Engine {
                 "wait_id": existing.wait_id,
                 "session": existing.session_name,
                 "tiers": existing.tiers,
+                "message": message,
             }));
         }
-        let wait = self
-            .store
-            .enqueue_wait(session, tiers, high_mem, max_wait_sec, poll_interval_sec, now)?;
+        let launch_json = launch.map(|spec| spec.to_json().to_string());
+        let preflight_json = preflight.map(Value::to_string);
+        let wait = self.store.enqueue_wait_with_launch(
+            session,
+            tiers,
+            high_mem,
+            max_wait_sec,
+            poll_interval_sec,
+            notify_thread,
+            launch_json.as_deref(),
+            preflight_json.as_deref(),
+            now,
+        )?;
         self.waker.wake();
         self.queue_waker.wake();
         let mut response = json!({
@@ -949,13 +1083,53 @@ impl Engine {
             "wait_id": wait.wait_id,
             "session": wait.session_name,
             "tiers": wait.tiers,
+            "message": message,
         });
+        if notify_thread.is_some() && !self.t3_login_state(now).is_valid() {
+            response["t3_login_warning"] =
+                json!("T3 login is missing or expired; notifications stay pending until the owner runs fornax t3-login.");
+        }
         if !self.queue_processor_active() {
             response["warning"] = json!(
                 "fornax-daemon is not running, so nothing will process this wait until it starts; run fornax-daemon."
             );
         }
         Ok(response)
+    }
+
+    fn run_queued_launch(&self, wait: &WaitRow, raw_launch: &str) -> Result<String, String> {
+        let queued = QueuedLaunch::from_stored(raw_launch)
+            .ok_or_else(|| "stored launch_json is invalid".to_string())?;
+        if let Some(raw_artifacts) = &queued.artifacts {
+            let spec = ArtifactSpec::parse(raw_artifacts).map_err(|error| error.to_string())?;
+            self.ensure_relay_job_unclaimed(&spec).map_err(|error| error.to_string())?;
+            install_staged_relay_on_session(&self.cfg, self.colab.as_ref(), &wait.session_name, &spec.relay_job_id)
+                .map_err(|error| error.to_string())?;
+        }
+        let preflight = wait
+            .preflight_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let launched = self
+            .launch_job(LaunchArgs {
+                session: wait.session_name.clone(),
+                name: queued.name,
+                command: queued.command,
+                progress_path: queued.progress_path,
+                log_path: queued.log_path,
+                proc_pattern: queued.proc_pattern,
+                auto_stop: queued.auto_stop,
+                disable_idle_watchdog: queued.disable_idle_watchdog,
+                preflight,
+                artifacts: queued.artifacts,
+                experiment: queued.experiment,
+                notify_thread: wait.notify_thread.clone(),
+            })
+            .map_err(|error| error.to_string())?;
+        launched["job"]["job_id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "launched job response carried no job_id".to_string())
     }
 
     fn wait_payload(&self, wait: &WaitRow, event: &str, status: &str, accelerator: Option<&str>, message: Option<&str>) -> Value {
@@ -994,26 +1168,45 @@ impl Engine {
                         fields.insert("reused".to_string(), json!(true));
                     }
                 }
-                self.notifier.notify(&payload);
+                if let Some(raw_launch) = &wait.launch_json {
+                    match self.run_queued_launch(wait, raw_launch) {
+                        Ok(job_id) => {
+                            if let Some(fields) = payload.as_object_mut() {
+                                fields.remove("auto_stop_in_sec");
+                                fields.insert("job_id".to_string(), json!(job_id));
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(fields) = payload.as_object_mut() {
+                                fields.insert(
+                                    "launch_error".to_string(),
+                                    json!(truncate_chars(&scrub_colab_output(&error), 400)),
+                                );
+                            }
+                        }
+                    }
+                }
+                self.enqueue_wait_event(wait, EventKind::GpuAllocated, &payload, now)?;
             }
             return Ok(());
         }
         if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
             if self.store.finish_wait(&wait.wait_id, "timed_out", None, Some("max_wait_sec elapsed"))? {
-                self.notifier.notify(&self.wait_payload(
+                let payload = self.wait_payload(
                     wait,
                     "gpu_wait_timed_out",
                     "timed_out",
                     None,
                     Some("max_wait_sec elapsed"),
-                ));
+                );
+                self.enqueue_wait_event(wait, EventKind::GpuWaitTimedOut, &payload, now)?;
             }
             return Ok(());
         }
         let message = queue_failure_message(result);
         if self.store.finish_wait(&wait.wait_id, "failed", None, Some(&message))? {
-            self.notifier
-                .notify(&self.wait_payload(wait, "gpu_wait_failed", "failed", None, Some(&message)));
+            let payload = self.wait_payload(wait, "gpu_wait_failed", "failed", None, Some(&message));
+            self.enqueue_wait_event(wait, EventKind::GpuWaitFailed, &payload, now)?;
         }
         Ok(())
     }

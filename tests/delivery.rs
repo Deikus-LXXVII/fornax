@@ -98,7 +98,8 @@ struct Fixture {
     relay: RunningRelay,
     engine: Arc<Engine>,
     colab: Arc<FakeColab>,
-    notifier: Arc<FakeNotifier>,
+    t3_login: Arc<fornax::wake::MemoryT3LoginStore>,
+    waker: Arc<FakeThreadWaker>,
     dir: TempDir,
     output_dir: PathBuf,
     vm: Arc<VmControls>,
@@ -125,7 +126,7 @@ impl Fixture {
         let store = Arc::new(Store::open(&config.db_path()).unwrap());
         let elapsed_reader = self.vm.fake_elapsed.clone();
         self.engine = Arc::new(
-            Engine::new(config, self.colab.clone(), store, self.notifier.clone())
+            Engine::new(config, self.colab.clone(), store, self.t3_login.clone(), self.waker.clone())
                 .with_delivery_elapsed_source(Arc::new(move || *elapsed_reader.lock().unwrap())),
         );
     }
@@ -268,7 +269,8 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
     config.relay_admin_token = ADMIN_TOKEN.to_string();
     let store = Arc::new(Store::open(&config.db_path()).unwrap());
     let colab = FakeColab::new(vec![live(SESSION, "A100")]);
-    let notifier = FakeNotifier::new(true);
+    let t3_login = fornax::wake::MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let waker = FakeThreadWaker::new();
 
     let staged = RelayClient::new(&admin_url, ADMIN_TOKEN).unwrap().stage(RELAY_JOB, &json!({})).unwrap();
     let token = staged["token"].as_str().unwrap().to_string();
@@ -315,12 +317,12 @@ fn fixture(configure_relay: impl FnOnce(&mut RelayServerConfig)) -> Fixture {
     }
     let elapsed_reader = fake_elapsed.clone();
     let engine = Arc::new(
-        Engine::new(config, colab.clone(), store, notifier.clone())
+        Engine::new(config, colab.clone(), store, t3_login.clone(), waker.clone())
             .with_delivery_elapsed_source(Arc::new(move || *elapsed_reader.lock().unwrap())),
     );
     let output_dir = dir.path.join("vm-out");
     std::fs::create_dir_all(&output_dir).unwrap();
-    Fixture { relay, engine, colab, notifier, dir, output_dir, vm, worker, token }
+    Fixture { relay, engine, colab, t3_login, waker, dir, output_dir, vm, worker, token }
 }
 
 fn launch_and_finish(fixture: &Fixture, required: Value) -> (String, f64) {

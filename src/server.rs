@@ -2,8 +2,9 @@ use crate::engine::Engine;
 use crate::http::{constant_time_eq, read_request, write_response, Request};
 use crate::mcp::{outcome_to_wire, DirectBackend};
 use crate::overview::{full_overview, render_prometheus_metrics};
-use crate::tools::{call_tool, tools_list};
+use crate::tools::{call_tool_for_thread, tools_list};
 use crate::util::now_ts;
+use crate::wake::NotifyThread;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -206,6 +207,7 @@ impl ServerContext {
                 self.engine.waker.wake();
                 self.engine.queue_waker.wake();
                 self.engine.delivery_waker.wake();
+                self.engine.notification_waker.wake();
                 Ok(json_response(200, &json!({"status": "ok"})))
             }
             ("POST", "/mcp/call") if origin == Origin::Unix => {
@@ -215,7 +217,11 @@ impl ServerContext {
                 };
                 let name = body.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let outcome = call_tool(&self.engine, name, &arguments);
+                let notify_thread = body
+                    .get("notify_thread")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| NotifyThread::parse(raw).ok());
+                let outcome = call_tool_for_thread(&self.engine, name, &arguments, notify_thread.as_ref());
                 Ok(json_response(200, &outcome_to_wire(outcome)))
             }
             _ => Ok(error_response(404, "not found")),

@@ -6,12 +6,13 @@ use fornax::config::Config;
 use fornax::engine::Engine;
 use fornax::errors::ValidationResult;
 use fornax::store::Store;
-use fornax::webhook::Notifier;
+use fornax::wake::{Delivery, MemoryT3LoginStore, NotifyThread, T3Login, ThreadWaker, WakeError, DEFAULT_T3_ORIGIN};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const TEST_THREAD_ID: &str = "thread-test-1";
 
 pub struct TempDir {
     pub path: PathBuf,
@@ -280,31 +281,64 @@ impl Colab for FakeColab {
     }
 }
 
-pub struct FakeNotifier {
-    pub events: Mutex<Vec<Value>>,
-    pub deliver: AtomicBool,
+#[derive(Debug, Clone)]
+pub struct WakeCall {
+    pub thread: String,
+    pub message: String,
 }
 
-impl FakeNotifier {
-    pub fn new(deliver: bool) -> Arc<FakeNotifier> {
-        Arc::new(FakeNotifier { events: Mutex::new(Vec::new()), deliver: AtomicBool::new(deliver) })
+impl WakeCall {
+    pub fn payload(&self) -> Value {
+        self.message
+            .lines()
+            .nth(2)
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or(Value::Null)
     }
 
-    pub fn set_deliver(&self, deliver: bool) {
-        self.deliver.store(deliver, Ordering::SeqCst);
+    pub fn event_name(&self) -> String {
+        self.payload()["event"].as_str().unwrap_or("").to_string()
+    }
+}
+
+pub struct FakeThreadWaker {
+    pub calls: Mutex<Vec<WakeCall>>,
+    pub outcomes: Mutex<VecDeque<Result<Delivery, WakeError>>>,
+    pub default_outcome: Mutex<Result<Delivery, WakeError>>,
+}
+
+impl FakeThreadWaker {
+    pub fn new() -> Arc<FakeThreadWaker> {
+        Arc::new(FakeThreadWaker {
+            calls: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(VecDeque::new()),
+            default_outcome: Mutex::new(Ok(Delivery::Steered)),
+        })
+    }
+
+    pub fn set_default(&self, outcome: Result<Delivery, WakeError>) {
+        *self.default_outcome.lock().unwrap() = outcome;
+    }
+
+    pub fn push_outcome(&self, outcome: Result<Delivery, WakeError>) {
+        self.outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    pub fn calls(&self) -> Vec<WakeCall> {
+        self.calls.lock().unwrap().clone()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event["event"].as_str().unwrap_or("").to_string())
-            .collect()
+        self.calls.lock().unwrap().iter().map(WakeCall::event_name).collect()
     }
 
     pub fn find(&self, name: &str) -> Option<Value> {
-        self.events.lock().unwrap().iter().find(|event| event["event"] == name).cloned()
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(WakeCall::payload)
+            .find(|payload| payload["event"] == name)
     }
 
     pub fn count(&self, name: &str) -> usize {
@@ -312,17 +346,33 @@ impl FakeNotifier {
     }
 }
 
-impl Notifier for FakeNotifier {
-    fn notify(&self, payload: &Value) -> bool {
-        self.events.lock().unwrap().push(payload.clone());
-        self.deliver.load(Ordering::SeqCst)
+impl ThreadWaker for FakeThreadWaker {
+    fn wake(&self, thread: &NotifyThread, message: &str) -> Result<Delivery, WakeError> {
+        self.calls.lock().unwrap().push(WakeCall {
+            thread: thread.as_str().to_string(),
+            message: message.to_string(),
+        });
+        if let Some(next) = self.outcomes.lock().unwrap().pop_front() {
+            return next;
+        }
+        self.default_outcome.lock().unwrap().clone()
+    }
+}
+
+pub fn valid_test_login(now: f64, days: f64) -> T3Login {
+    T3Login {
+        origin: DEFAULT_T3_ORIGIN.to_string(),
+        client_id: format!("client-{}", fornax::util::random_hex(4)),
+        access_token: format!("stub-{}", fornax::util::random_hex(16)),
+        expires_at: now + days * 86_400.0,
     }
 }
 
 pub struct Harness {
     pub engine: Arc<Engine>,
     pub colab: Arc<FakeColab>,
-    pub notifier: Arc<FakeNotifier>,
+    pub t3_login: Arc<MemoryT3LoginStore>,
+    pub waker: Arc<FakeThreadWaker>,
     pub dir: TempDir,
 }
 
@@ -331,9 +381,10 @@ pub fn harness(sessions: Vec<LiveSession>) -> Harness {
     let cfg = Config::for_data_dir(dir.path.join("data"), "fake-colab");
     let store = Arc::new(Store::open(&cfg.db_path()).expect("open store"));
     let colab = FakeColab::new(sessions);
-    let notifier = FakeNotifier::new(true);
-    let engine = Arc::new(Engine::new(cfg, colab.clone(), store, notifier.clone()));
-    Harness { engine, colab, notifier, dir }
+    let t3_login = MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let waker = FakeThreadWaker::new();
+    let engine = Arc::new(Engine::new(cfg, colab.clone(), store, t3_login.clone(), waker.clone()));
+    Harness { engine, colab, t3_login, waker, dir }
 }
 
 pub fn gpu_probe(util: f64, vram_used_mb: f64, vram_total_mb: f64, cpu_pct: f64, jobs: Value) -> Value {
@@ -363,6 +414,7 @@ pub fn launch(harness: &Harness, session: &str, name: &str, auto_stop: bool) -> 
             name: name.to_string(),
             command: format!("python {name}.py"),
             auto_stop,
+            notify_thread: Some(TEST_THREAD_ID.to_string()),
             ..Default::default()
         })
         .expect("launch succeeds");

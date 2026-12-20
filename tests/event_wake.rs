@@ -49,3 +49,845 @@ fn refusal_note_is_scrubbed_and_truncated_to_1000_chars() {
     assert!(!refusal_part.contains('\n'), "{refusal_part}");
     assert_eq!(refusal_part.chars().count(), 1000);
 }
+
+use fornax::config::Config;
+use fornax::daemon::bind_unix_socket;
+use fornax::engine::Engine;
+use fornax::errors::ToolError;
+use fornax::http::{parse_query, read_request};
+use fornax::mcp::{handle_request, SocketBackend};
+use fornax::relay_client::RelayClient;
+use fornax::relay_server::{start as start_relay, RelayServerConfig};
+use fornax::server::{serve_connection, Origin, ServerContext};
+use fornax::store::{NewNotification, Store};
+use fornax::tools::{call_tool, call_tool_for_thread};
+use fornax::wake::{
+    pkce_challenge, run_t3_login_with, Delivery, MemoryT3LoginStore, NotifyThread, T3Login,
+    T3LoginStore, T3McpWaker, ThreadWaker, WakeError,
+};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: std::collections::HashMap<String, String>,
+    body: String,
+}
+
+struct StubHttpServer {
+    origin: String,
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl StubHttpServer {
+    fn start(
+        expected_requests: usize,
+        handler: impl Fn(&RecordedRequest, usize) -> (u16, &'static str, Vec<(&'static str, String)>, String)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let join = thread::spawn(move || {
+            for index in 0..expected_requests {
+                if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let request = read_request(&mut stream).unwrap();
+                let item = RecordedRequest {
+                    method: request.method.clone(),
+                    path: request.path.clone(),
+                    headers: request.headers.clone(),
+                    body: String::from_utf8_lossy(&request.body).into_owned(),
+                };
+                let (code, content_type, extra_headers, body) = handler(&item, index);
+                recorded.lock().unwrap().push(item);
+                let mut head = format!(
+                    "HTTP/1.1 {code} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    fornax::http::status_text(code),
+                    body.len()
+                );
+                for (name, value) in extra_headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        StubHttpServer {
+            origin: format!("http://{addr}"),
+            addr,
+            stop,
+            requests,
+            join: Some(join),
+        }
+    }
+
+    fn finish(mut self) -> Vec<RecordedRequest> {
+        if let Some(join) = self.join.take() {
+            join.join().unwrap();
+        }
+        let recorded = self.requests.lock().unwrap().clone();
+        recorded
+    }
+}
+
+impl Drop for StubHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+            let _ = join.join();
+        }
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> (u16, String) {
+    use std::io::Read;
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+        assert!(buffer.len() <= fornax::http::MAX_HEADER_BYTES, "response headers exceeded limit");
+        let read = stream.read(&mut chunk).expect("read response header");
+        assert!(read > 0, "connection closed before response headers completed");
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("parse HTTP status");
+    let content_length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .expect("response must include Content-Length");
+    assert!(content_length <= fornax::http::MAX_BODY_BYTES, "response body exceeded limit");
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).expect("read response body");
+        assert!(read > 0, "connection closed before Content-Length body completed");
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn spawn_loopback_callback(url: &str, code: &'static str, state_override: Option<&'static str>) -> thread::JoinHandle<u16> {
+    let (_, query_str) = url.split_once('?').unwrap();
+    let query = parse_query(query_str);
+    let redirect_uri = query.get("redirect_uri").unwrap().clone();
+    let state = state_override
+        .map(str::to_string)
+        .unwrap_or_else(|| query.get("state").unwrap().clone());
+    thread::spawn(move || {
+        let rest = redirect_uri.strip_prefix("http://").unwrap();
+        let (authority, path) = rest.split_once('/').unwrap();
+        let addr: std::net::SocketAddr = authority.parse().unwrap();
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let request = format!(
+            "GET /{path}?code={code}&state={state} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        read_http_response(&mut stream).0
+    })
+}
+
+#[test]
+fn t3_oauth_pkce_flow_discovers_registers_checks_state_and_exchanges_token() {
+    let expected_token = format!("stub-oauth-{}", fornax::util::random_hex(12));
+    let token_for_server = expected_token.clone();
+    let origin_slot = Arc::new(Mutex::new(String::new()));
+    let origin_reader = origin_slot.clone();
+    let stub = StubHttpServer::start(3, move |req, _index| {
+        let origin = origin_reader.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-authorization-server") => (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "registration_endpoint": format!("{origin}/oauth/mcp/register"),
+                    "authorization_endpoint": format!("{origin}/oauth/mcp/authorize"),
+                    "token_endpoint": format!("{origin}/oauth/mcp/token"),
+                })
+                .to_string(),
+            ),
+            ("POST", "/oauth/mcp/register") => {
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                assert_eq!(body["token_endpoint_auth_method"], "none");
+                assert_eq!(body["grant_types"], json!(["authorization_code"]));
+                (201, "application/json", vec![], json!({"client_id": "fornax-pub-1"}).to_string())
+            }
+            ("POST", "/oauth/mcp/token") => (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "access_token": token_for_server,
+                    "expires_in": 2_592_000,
+                    "scope": "orchestration:read orchestration:operate",
+                })
+                .to_string(),
+            ),
+            other => panic!("unexpected stub request: {other:?}"),
+        }
+    });
+    *origin_slot.lock().unwrap() = stub.origin.clone();
+
+    let store = MemoryT3LoginStore::new(None);
+    let captured_auth_url = Arc::new(Mutex::new(String::new()));
+    let auth_url_slot = captured_auth_url.clone();
+    let callback_handle = Arc::new(Mutex::new(None));
+    let callback_slot = callback_handle.clone();
+    let outcome = run_t3_login_with(&stub.origin, store.as_ref(), Duration::from_secs(5), 1000.0, &|url| {
+        *auth_url_slot.lock().unwrap() = url.to_string();
+        *callback_slot.lock().unwrap() = Some(spawn_loopback_callback(url, "code-123", None));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(callback_handle.lock().unwrap().take().unwrap().join().unwrap(), 200);
+
+    assert_eq!(outcome.expires_at, 1000.0 + 2_592_000.0);
+    assert_eq!(outcome.scope, "orchestration:read orchestration:operate");
+    let saved = store.load().unwrap();
+    assert_eq!(saved.origin, stub.origin);
+    assert_eq!(saved.client_id, "fornax-pub-1");
+    assert_eq!(saved.access_token, expected_token);
+
+    let auth_url = captured_auth_url.lock().unwrap().clone();
+    let query = parse_query(auth_url.split_once('?').unwrap().1);
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["resource"], format!("{}/mcp", stub.origin));
+    assert_eq!(query["scope"], "orchestration:read orchestration:operate");
+
+    let requests = stub.finish();
+    let form = parse_query(&requests[2].body);
+    assert_eq!(form["grant_type"], "authorization_code");
+    assert_eq!(form["code"], "code-123");
+    assert_eq!(form["client_id"], "fornax-pub-1");
+    assert_eq!(form["resource"], format!("{}/mcp", saved.origin));
+    assert_eq!(pkce_challenge(&form["code_verifier"]), query["code_challenge"]);
+}
+
+#[test]
+fn t3_oauth_rejects_mismatched_state_without_exchanging_token() {
+    let origin_slot = Arc::new(Mutex::new(String::new()));
+    let origin_reader = origin_slot.clone();
+    let stub = StubHttpServer::start(2, move |req, _| {
+        let origin = origin_reader.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-authorization-server") => (
+                200,
+                "application/json",
+                vec![],
+                json!({
+                    "registration_endpoint": format!("{origin}/oauth/mcp/register"),
+                    "authorization_endpoint": format!("{origin}/oauth/mcp/authorize"),
+                    "token_endpoint": format!("{origin}/oauth/mcp/token"),
+                })
+                .to_string(),
+            ),
+            ("POST", "/oauth/mcp/register") => {
+                (200, "application/json", vec![], json!({"client_id": "c-1"}).to_string())
+            }
+            other => panic!("token endpoint must never be called on bad state: {other:?}"),
+        }
+    });
+    *origin_slot.lock().unwrap() = stub.origin.clone();
+
+    let store = MemoryT3LoginStore::new(None);
+    let callback_handle = Arc::new(Mutex::new(None));
+    let callback_slot = callback_handle.clone();
+    let error = run_t3_login_with(&stub.origin, store.as_ref(), Duration::from_secs(5), 1000.0, &|url| {
+        *callback_slot.lock().unwrap() = Some(spawn_loopback_callback(url, "code-123", Some("wrong-state")));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(callback_handle.lock().unwrap().take().unwrap().join().unwrap(), 400);
+    assert!(error.contains("state mismatch"), "{error}");
+    assert!(store.load().is_none());
+    let _ = stub.finish();
+}
+
+#[test]
+fn t3_mcp_waker_handles_json_sse_401_escalation_and_login_states() {
+    let thread = NotifyThread::parse("thread-abc").unwrap();
+
+    let missing_store = MemoryT3LoginStore::new(None);
+    let missing_waker = T3McpWaker::with_clock(missing_store, Arc::new(|| 100.0));
+    assert_eq!(missing_waker.wake(&thread, "hi"), Err(WakeError::LoginMissing));
+
+    let expired_token = format!("stub-exp-{}", fornax::util::random_hex(8));
+    let expired_store = MemoryT3LoginStore::new(Some(T3Login {
+        origin: "http://127.0.0.1:9".to_string(),
+        client_id: "c1".to_string(),
+        access_token: expired_token,
+        expires_at: 100.0,
+    }));
+    let expired_waker = T3McpWaker::with_clock(expired_store, Arc::new(|| 100.0));
+    assert_eq!(expired_waker.wake(&thread, "hi"), Err(WakeError::LoginExpired));
+
+    let ok_token = format!("stub-ok-{}", fornax::util::random_hex(8));
+    let stub = StubHttpServer::start(3, |_req, index| match index {
+        0 => (
+            200,
+            "application/json",
+            vec![("mcp-session-id", "sess-42".to_string())],
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}}).to_string(),
+        ),
+        1 => (202, "application/json", vec![], String::new()),
+        _ => (
+            200,
+            "text/event-stream",
+            vec![],
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"delivery\\\":\\\"steered\\\"}\"}]}}\n\n"
+                .to_string(),
+        ),
+    });
+    let store = MemoryT3LoginStore::new(Some(T3Login {
+        origin: stub.origin.clone(),
+        client_id: "c1".to_string(),
+        access_token: ok_token.clone(),
+        expires_at: 9999.0,
+    }));
+    let waker = T3McpWaker::with_clock(store.clone(), Arc::new(|| 100.0));
+    assert_eq!(waker.wake(&thread, "hello sse"), Ok(Delivery::Steered));
+    let requests = stub.finish();
+    assert_eq!(requests[0].headers["authorization"], format!("Bearer {ok_token}"));
+    assert_eq!(requests[0].headers["mcp-protocol-version"], "2025-06-18");
+    assert!(requests[0].headers["accept"].contains("text/event-stream"));
+    assert_eq!(requests[2].headers["mcp-session-id"], "sess-42");
+    let call_body: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(call_body["params"]["name"], "t3_thread_send");
+    assert_eq!(call_body["params"]["arguments"]["threadId"], "thread-abc");
+    assert_eq!(call_body["params"]["arguments"]["message"], "hello sse");
+    assert_eq!(call_body["params"]["arguments"]["mode"], "auto");
+
+    let unauth_stub = StubHttpServer::start(1, |_, _| {
+        (401, "application/json", vec![], json!({"error": "unauthorized"}).to_string())
+    });
+    store.set(Some(T3Login {
+        origin: unauth_stub.origin.clone(),
+        client_id: "c1".to_string(),
+        access_token: ok_token.clone(),
+        expires_at: 9999.0,
+    }));
+    assert_eq!(waker.wake(&thread, "hi"), Err(WakeError::Unauthorized));
+    let _ = unauth_stub.finish();
+
+    let denied_stub = StubHttpServer::start(3, |_, index| match index {
+        0 => (
+            200,
+            "application/json",
+            vec![("mcp-session-id", "sess-99".to_string())],
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string(),
+        ),
+        1 => (202, "application/json", vec![], String::new()),
+        _ => (
+            200,
+            "application/json",
+            vec![],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "isError": true,
+                    "content": [{"type": "text", "text": "{\"code\":\"runtime_mode_escalation_denied\",\"message\":\"need full-access\"}"}],
+                },
+            })
+            .to_string(),
+        ),
+    });
+    store.set(Some(T3Login {
+        origin: denied_stub.origin.clone(),
+        client_id: "c1".to_string(),
+        access_token: ok_token,
+        expires_at: 9999.0,
+    }));
+    assert_eq!(
+        waker.wake(&thread, "hi"),
+        Err(WakeError::ToolFailed("runtime_mode_escalation_denied".to_string(), "need full-access".to_string()))
+    );
+    let _ = denied_stub.finish();
+}
+
+#[test]
+fn outbox_delivers_oldest_first_retries_with_backoff_and_gives_up() {
+    let h = harness(vec![]);
+    let first = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "gpu_allocated", wait_id: Some("w1"), job_id: None, message: "first" },
+            100.0,
+        )
+        .unwrap();
+    let second = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("j1"), message: "second" },
+            100.0,
+        )
+        .unwrap();
+
+    h.waker.push_outcome(Ok(Delivery::Started));
+    h.waker.push_outcome(Ok(Delivery::Queued));
+    let done = h.engine.deliver_due_notifications(100.0).unwrap();
+    assert_eq!(done.delivered, 2);
+    let calls = h.waker.calls();
+    assert_eq!(calls[0].message, "first");
+    assert_eq!(calls[1].message, "second");
+    let rows = h.engine.store.list_notifications().unwrap();
+    assert_eq!(rows.iter().find(|row| row.id == first.id).unwrap().delivery.as_deref(), Some("started"));
+    assert_eq!(rows.iter().find(|row| row.id == second.id).unwrap().delivery.as_deref(), Some("queued"));
+
+    let retry_row = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_failed", wait_id: None, job_id: Some("j2"), message: "retry" },
+            200.0,
+        )
+        .unwrap();
+    h.waker.set_default(Err(WakeError::Unreachable("down".to_string())));
+
+    assert_eq!(h.engine.deliver_due_notifications(200.0).unwrap().failed, 1);
+    let after_1 = h.engine.store.list_notifications().unwrap().into_iter().find(|r| r.id == retry_row.id).unwrap();
+    assert_eq!(after_1.attempts, 1);
+    assert_eq!(after_1.next_attempt_at, Some(230.0));
+
+    assert_eq!(h.engine.deliver_due_notifications(229.0).unwrap().failed, 0);
+    assert_eq!(h.engine.deliver_due_notifications(230.0).unwrap().failed, 1);
+    let after_2 = h.engine.store.list_notifications().unwrap().into_iter().find(|r| r.id == retry_row.id).unwrap();
+    assert_eq!(after_2.attempts, 2);
+    assert_eq!(after_2.next_attempt_at, Some(350.0));
+
+    assert_eq!(h.engine.deliver_due_notifications(350.0).unwrap().failed, 1);
+    let after_3 = h.engine.store.list_notifications().unwrap().into_iter().find(|r| r.id == retry_row.id).unwrap();
+    assert_eq!(after_3.attempts, 3);
+    assert_eq!(after_3.next_attempt_at, Some(950.0));
+
+    assert_eq!(h.engine.deliver_due_notifications(950.0).unwrap().failed, 1);
+    let given_up = h.engine.store.list_notifications().unwrap().into_iter().find(|r| r.id == retry_row.id).unwrap();
+    assert_eq!(given_up.attempts, 4);
+    assert_eq!(given_up.next_attempt_at, None);
+    assert!(given_up.delivered_at.is_none());
+    assert!(given_up.last_error.as_deref().unwrap().contains("unreachable"));
+    assert_eq!(h.engine.deliver_due_notifications(5000.0).unwrap().failed, 0);
+}
+
+#[test]
+fn no_thread_inserts_no_outbox_row_and_overview_reports_t3_login_state() {
+    let h = harness(vec![live("s1", "A100")]);
+    let launched = h
+        .engine
+        .launch_job(fornax::engine::LaunchArgs {
+            session: "s1".to_string(),
+            name: "quiet".to_string(),
+            command: "python q.py".to_string(),
+            auto_stop: true,
+            notify_thread: None,
+            ..Default::default()
+        })
+        .unwrap();
+    let job_id = launched["job"]["job_id"].as_str().unwrap().to_string();
+    let created = launched["job"]["created_at"].as_f64().unwrap();
+    set_single_job_probe(
+        &h,
+        "s1",
+        gpu_probe(90.0, 50_000.0, 81_920.0, 20.0, json!({})),
+        &job_id,
+        job_probe(false, &[format!("__FORNAX_START__:{job_id}"), format!("__FORNAX_DONE__:{job_id}")]),
+    );
+    h.engine.poll_at(created + 10.0).unwrap();
+    assert!(h.engine.store.list_notifications().unwrap().is_empty());
+    assert_eq!(h.engine.store.get_job(&job_id).unwrap().unwrap().stop_after_ts, Some(created + 130.0));
+
+    let now = fornax::util::now_ts();
+    h.t3_login.set(None);
+    let missing = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert_eq!(missing["t3_login"], "missing");
+    assert!(missing["attention"].as_array().unwrap().iter().any(|item| item["why"] == "t3_login_missing"));
+
+    h.t3_login.set(Some(valid_test_login(now, -1.0)));
+    let expired = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert_eq!(expired["t3_login"], "expired");
+    assert!(expired["attention"].as_array().unwrap().iter().any(|item| item["why"] == "t3_login_expired"));
+
+    h.t3_login.set(Some(valid_test_login(now, 2.5)));
+    let expiring = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert!(expiring["t3_login"].as_f64().unwrap() <= 3.0);
+    assert!(expiring["attention"].as_array().unwrap().iter().any(|item| item["why"] == "t3_login_expiring"));
+
+    h.t3_login.set(Some(valid_test_login(now, 10.0)));
+    let healthy = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert!(healthy["t3_login"].as_f64().unwrap() > 3.0);
+    assert!(healthy.get("attention").is_none());
+}
+
+#[test]
+fn wait_gpu_launch_validation_request_hash_and_queued_relay_launch() {
+    let dir = TempDir::new("queued-launch");
+    let drive = dir.path.join("drive");
+    std::fs::create_dir_all(drive.join("job-data")).unwrap();
+    std::fs::write(drive.join("job-data/train.csv"), b"x,y\n1,2\n").unwrap();
+    std::fs::create_dir_all(drive.join("models/base")).unwrap();
+    std::fs::write(drive.join("models/base/config.json"), b"{}").unwrap();
+    let rclone_log = dir.path.join("rclone.log");
+    let rclone = dir.path.join("rclone");
+    std::fs::write(
+        &rclone,
+        format!(
+            "#!/bin/bash\necho \"$@\" >> \"{}\"\nif [ \"$1\" = \"version\" ]; then echo \"rclone v1.68.0\"; exit 0; fi\nargs=(\"$@\")\ncount=${{#args[@]}}\nmkdir -p \"${{args[$((count-1))]}}\"\ncp -R \"${{args[$((count-2))]}}\"/. \"${{args[$((count-1))]}}\"/\n",
+            rclone_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut relay_cfg = RelayServerConfig::for_data_dir(dir.path.join("relay"));
+    relay_cfg.worker_port = 0;
+    relay_cfg.admin_port = 0;
+    relay_cfg.admin_token = "queued-launch-admin".to_string();
+    relay_cfg.min_free_gb = 0;
+    relay_cfg.rclone_bin = rclone.to_string_lossy().into_owned();
+    relay_cfg.rclone_remote = format!("{}/", drive.display());
+    relay_cfg.sweep_interval_sec = 3600;
+    let relay = start_relay(relay_cfg).unwrap();
+
+    let mut cfg = Config::for_data_dir(dir.path.join("data"), "fake-colab");
+    cfg.relay_admin_url = format!("http://{}", relay.admin_addrs[0]);
+    cfg.relay_public_url = format!("http://{}", relay.worker_addrs[0]);
+    cfg.relay_admin_token = "queued-launch-admin".to_string();
+    let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
+    let colab = FakeColab::new(vec![]);
+    let t3_login = MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let waker = FakeThreadWaker::new();
+    let engine = Arc::new(Engine::new(cfg, colab.clone(), store, t3_login, waker.clone()));
+    let thread = NotifyThread::parse(TEST_THREAD_ID).unwrap();
+
+    let staged = RelayClient::new(&engine.cfg.relay_admin_url, "queued-launch-admin")
+        .unwrap()
+        .stage("relay-q1", &json!({"drive_sources": ["job-data"], "shared_drive_sources": ["models/base"]}))
+        .unwrap();
+    assert_eq!(staged["shared_prefixes"], json!(["models/base"]));
+    let rclone_copy_count = || {
+        std::fs::read_to_string(&rclone_log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("copy "))
+            .count()
+    };
+    let rclone_calls_after_stage = std::fs::read_to_string(&rclone_log).unwrap().lines().count();
+    assert_eq!(rclone_copy_count(), 2);
+
+    let launch_spec = json!({
+        "name": "queued-train",
+        "command": "python train.py",
+        "artifacts": {"relay_job_id": "relay-q1", "output_dir": "/content/out", "drive_dest": "Colab-Jobs/p/q1"},
+    });
+    let sync_err = call_tool_for_thread(
+        &engine,
+        "fornax_wait_gpu",
+        &json!({"session": "q1", "tiers": ["A100"], "async_wait": false, "launch": launch_spec}),
+        Some(&thread),
+    );
+    assert!(matches!(sync_err, Err(ToolError::Validation(error)) if error.invalid_field == "launch"));
+
+    let bad_launch = call_tool_for_thread(
+        &engine,
+        "fornax_wait_gpu",
+        &json!({"session": "q1", "tiers": ["A100"], "async_wait": true, "launch": {"name": " ", "command": "x"}}),
+        Some(&thread),
+    );
+    assert!(matches!(bad_launch, Err(ToolError::Validation(_))));
+
+    let first_req = json!({"session": "q1", "tiers": ["A100"], "async_wait": true, "launch": launch_spec});
+    let token = call_tool_for_thread(&engine, "fornax_wait_gpu", &first_req, Some(&thread)).unwrap()["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let preflight = json!({
+        "micro_batch_size": 16,
+        "grad_accum_steps": 1,
+        "expected_vram_gb": 60.0,
+        "gradient_checkpointing": false,
+        "precision": "bf16",
+        "why_not_smaller_tier": "needs 60 GB",
+    });
+    let mismatch = call_tool_for_thread(
+        &engine,
+        "fornax_wait_gpu",
+        &json!({
+            "session": "q1",
+            "tiers": ["A100"],
+            "async_wait": true,
+            "confirm_token": token,
+            "preflight": preflight,
+            "launch": {"name": "different", "command": "python other.py"},
+        }),
+        Some(&thread),
+    );
+    assert!(matches!(mismatch, Err(ToolError::Validation(error)) if error.code == "invalid_confirm_token"));
+
+    let mut confirmed = first_req.clone();
+    confirmed["confirm_token"] = json!(token);
+    confirmed["preflight"] = preflight;
+    let queued = call_tool_for_thread(&engine, "fornax_wait_gpu", &confirmed, Some(&thread)).unwrap();
+    assert!(queued["message"].as_str().unwrap().contains("never sleep on a timer"));
+    let wait_id = queued["wait_id"].as_str().unwrap().to_string();
+
+    colab.with(|state| {
+        state.exec_hook = Some(Arc::new(|_session, code| {
+            if code.contains("__FORNAX_RELAY_READY__") {
+                return Some(fornax::colab::CommandResult {
+                    returncode: 0,
+                    stdout: "__FORNAX_RELAY_READY__{\"ready\": true, \"reason\": \"\"}\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            None
+        }));
+    });
+
+    let wait_row = engine.store.get_wait(&wait_id).unwrap().unwrap();
+    let allocate_at = wait_row.created_at + 5.0;
+    engine.process_queue_at(allocate_at).unwrap();
+    assert_eq!(std::fs::read_to_string(&rclone_log).unwrap().lines().count(), rclone_calls_after_stage);
+
+    let scripts = colab.with(|state| state.launch_scripts.clone());
+    let install_script = scripts.iter().find(|s| s.contains("fornax_relay_installed")).expect("relay installed");
+    let token_start = install_script.find("frx_").unwrap();
+    let installed_token = &install_script[token_start..token_start + 52];
+    let mut worker_stream = TcpStream::connect_timeout(&relay.worker_addrs[0], Duration::from_secs(5)).unwrap();
+    worker_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    worker_stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    worker_stream
+        .write_all(
+            format!(
+                "GET /v1/jobs/relay-q1/manifest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {installed_token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    worker_stream.flush().unwrap();
+    let (worker_status, manifest_body) = read_http_response(&mut worker_stream);
+    assert_eq!(worker_status, 200);
+    let manifest: Value = serde_json::from_str(&manifest_body).unwrap();
+    assert_eq!(manifest["shared"][0]["path"], "models/base/config.json");
+
+    engine.deliver_due_notifications(allocate_at).unwrap();
+    let event = waker.find("gpu_allocated").unwrap();
+    let job_id = event["job_id"].as_str().unwrap().to_string();
+    assert!(event.get("auto_stop_in_sec").is_none());
+    assert!(engine.store.get_session("q1").unwrap().unwrap().auto_stop_after_ts.is_none());
+    let job = engine.store.get_job(&job_id).unwrap().unwrap();
+    assert_eq!(job.notify_thread.as_deref(), Some(TEST_THREAD_ID));
+    assert_eq!(engine.store.job_experiment_state(&job_id).unwrap().preflight.unwrap()["micro_batch_size"], json!(16));
+
+    let failing_wait = engine
+        .enqueue_wait_with_launch(
+            "q-fail",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some(TEST_THREAD_ID),
+            Some(&fornax::preflight::QueuedLaunch::parse_value(&json!({"name": "boom", "command": "python fail.py"})).unwrap()),
+            None,
+            allocate_at + 10.0,
+        )
+        .unwrap();
+    let failing_wait_id = failing_wait["wait_id"].as_str().unwrap().to_string();
+    colab.with(|state| state.exec_ok = false);
+    engine.process_queue_at(allocate_at + 11.0).unwrap();
+    engine.deliver_due_notifications(allocate_at + 11.0).unwrap();
+    let failed_event = waker
+        .calls()
+        .into_iter()
+        .map(|call| call.payload())
+        .find(|payload| payload["wait_id"] == failing_wait_id)
+        .unwrap();
+    assert!(failed_event["launch_error"].as_str().is_some());
+    assert_eq!(failed_event["auto_stop_in_sec"], json!(420.0));
+    assert_eq!(engine.store.get_session("q-fail").unwrap().unwrap().auto_stop_after_ts, Some(allocate_at + 11.0 + 420.0));
+
+    relay.shutdown();
+}
+
+struct GuardedUnixServer {
+    path: std::path::PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for GuardedUnixServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = std::os::unix::net::UnixStream::connect(&self.path);
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn socket_backend_forwards_notify_thread_and_session_lost_and_delivery_failed_enqueue_events() {
+    let h = harness(vec![live("s1", "A100")]);
+    let dir = TempDir::short("wake-sock");
+    let cfg = Config::for_data_dir(dir.path.clone(), "/nonexistent/colab-bin");
+    let listener = bind_unix_socket(&cfg.socket_path()).unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let context = Arc::new(ServerContext::new(h.engine.clone(), "", &[]));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let join = thread::spawn(move || {
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                serve_connection(&mut stream, &context, Origin::Unix);
+            }
+        }
+    });
+    let _server = GuardedUnixServer { path: cfg.socket_path(), stop, join: Some(join) };
+
+    let thread = NotifyThread::parse("thread-from-mcp").unwrap();
+    let backend = SocketBackend::with_notify_thread(cfg.clone(), Some(thread));
+    let response = handle_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "fornax_launch_job", "arguments": {"session": "s1", "name": "proxied", "command": "python p.py"}},
+        }),
+        &backend,
+    )
+    .unwrap();
+    let body: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let job_id = body["job"]["job_id"].as_str().unwrap().to_string();
+    let created = body["job"]["created_at"].as_f64().unwrap();
+    assert_eq!(h.engine.store.get_job(&job_id).unwrap().unwrap().notify_thread.as_deref(), Some("thread-from-mcp"));
+
+    h.colab.with(|state| state.sessions.clear());
+    h.engine.poll_at(created + 10.0).unwrap();
+    h.engine.deliver_due_notifications(created + 10.0).unwrap();
+    assert_eq!(h.waker.count("job_session_lost"), 1);
+    assert_eq!(h.waker.calls()[0].thread, "thread-from-mcp");
+
+    let spec = fornax::delivery::ArtifactSpec::parse(&json!({
+        "relay_job_id": "missing-relay",
+        "output_dir": "/content/out",
+        "drive_dest": "Colab-Jobs/p/missing",
+    }))
+    .unwrap();
+    let delivery_job = h
+        .engine
+        .store
+        .create_job(
+            fornax::store::NewJob {
+                name: "dl".to_string(),
+                session_name: "s-gone".to_string(),
+                command: "python dl.py".to_string(),
+                notify_thread: Some("thread-dl".to_string()),
+                ..Default::default()
+            },
+            created + 20.0,
+        )
+        .unwrap();
+    h.engine.store.create_delivery(&delivery_job.job_id, &spec, created + 20.0).unwrap();
+    h.engine.store.execute_raw(&format!("update jobs set status='session_lost' where job_id='{}'", delivery_job.job_id)).unwrap();
+    h.engine.process_deliveries_at(created + 21.0).unwrap();
+    h.engine.deliver_due_notifications(created + 22.0).unwrap();
+    let failed_delivery = h.waker.find("delivery_failed").expect("delivery_failed event");
+    assert_eq!(failed_delivery["job_id"], json!(delivery_job.job_id));
+    assert_eq!(failed_delivery["step"], "training_completed");
+}
+
+#[test]
+fn queued_launch_runs_on_reused_session_and_inherits_notify_thread() {
+    let h = harness(vec![live("reuse-vm", "A100")]);
+    let launch = fornax::preflight::QueuedLaunch::parse_value(&json!({
+        "name": "reuse-job",
+        "command": "python reuse.py",
+    }))
+    .unwrap();
+    let preflight = json!({"micro_batch_size": 8, "expected_vram_gb": 40.0, "gradient_checkpointing": false, "precision": "bf16", "why_not_smaller_tier": "needs 40 GB"});
+    let wait = h
+        .engine
+        .enqueue_wait_with_launch(
+            "reuse-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some(TEST_THREAD_ID),
+            Some(&launch),
+            Some(&preflight),
+            100.0,
+        )
+        .unwrap();
+    let wait_id = wait["wait_id"].as_str().unwrap().to_string();
+    let created = h.engine.store.get_wait(&wait_id).unwrap().unwrap().created_at;
+    h.engine.process_queue_at(created + 1.0).unwrap();
+    h.engine.deliver_due_notifications(created + 1.0).unwrap();
+
+    assert_eq!(h.colab.with(|state| state.create_calls.len()), 0);
+    let event = h.waker.find("gpu_allocated").unwrap();
+    assert_eq!(event["reused"], json!(true));
+    assert!(event.get("auto_stop_in_sec").is_none());
+    let job_id = event["job_id"].as_str().unwrap().to_string();
+    assert_eq!(h.engine.store.get_job(&job_id).unwrap().unwrap().notify_thread.as_deref(), Some(TEST_THREAD_ID));
+    assert_eq!(h.engine.store.job_experiment_state(&job_id).unwrap().preflight.unwrap()["micro_batch_size"], json!(8));
+}
+
+#[test]
+fn tool_schemas_hide_notify_thread_and_drop_webhooks() {
+    let rendered = serde_json::to_string(&*fornax::tools::TOOLS).unwrap();
+    assert!(!rendered.to_lowercase().contains("webhook"));
+    assert!(!rendered.contains("notify_thread"));
+    for tool in fornax::tools::TOOLS.iter() {
+        if tool["name"] == "fornax_wait_gpu" {
+            assert_eq!(tool["inputSchema"]["properties"]["launch"]["additionalProperties"], json!(false));
+        }
+    }
+}
