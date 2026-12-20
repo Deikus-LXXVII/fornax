@@ -891,3 +891,107 @@ fn tool_schemas_hide_notify_thread_and_drop_webhooks() {
         }
     }
 }
+
+#[test]
+fn enqueue_wait_rejects_mismatched_thread_launch_or_preflight_naming_existing_wait() {
+    let h = harness(vec![]);
+    let launch_a = fornax::preflight::QueuedLaunch::parse_value(&json!({
+        "name": "job-a",
+        "command": "python a.py",
+    }))
+    .unwrap();
+    let launch_b = fornax::preflight::QueuedLaunch::parse_value(&json!({
+        "name": "job-b",
+        "command": "python b.py",
+    }))
+    .unwrap();
+    let preflight_a = json!({"micro_batch_size": 8, "expected_vram_gb": 40.0});
+    let preflight_b = json!({"micro_batch_size": 16, "expected_vram_gb": 60.0});
+
+    let first = h
+        .engine
+        .enqueue_wait_with_launch(
+            "dup-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some("thread-owner-a"),
+            Some(&launch_a),
+            Some(&preflight_a),
+            100.0,
+        )
+        .unwrap();
+    let wait_id = first["wait_id"].as_str().unwrap().to_string();
+
+    let identical = h
+        .engine
+        .enqueue_wait_with_launch(
+            "dup-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some("thread-owner-a"),
+            Some(&launch_a),
+            Some(&preflight_a),
+            101.0,
+        )
+        .unwrap();
+    assert_eq!(identical["already_queued"], json!(true));
+    assert_eq!(identical["wait_id"], json!(wait_id));
+    assert!(identical["message"].as_str().unwrap().contains("send a message to your thread"));
+
+    for (label, thread, launch, preflight) in [
+        ("notify_thread", Some("thread-owner-b"), Some(&launch_a), Some(&preflight_a)),
+        ("notify_thread", None, Some(&launch_a), Some(&preflight_a)),
+        ("launch", Some("thread-owner-a"), Some(&launch_b), Some(&preflight_a)),
+        ("launch", Some("thread-owner-a"), None, Some(&preflight_a)),
+        ("preflight", Some("thread-owner-a"), Some(&launch_a), Some(&preflight_b)),
+        ("preflight", Some("thread-owner-a"), Some(&launch_a), None),
+    ] {
+        let result = h.engine.enqueue_wait_with_launch(
+            "dup-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            thread,
+            launch,
+            preflight,
+            102.0,
+        );
+        match result {
+            Err(ToolError::Validation(error)) => {
+                assert!(error.message.contains(&wait_id), "{label}: {}", error.message);
+                assert!(error.message.contains(label), "{label}: {}", error.message);
+                assert!(!error.message.contains("thread-owner-a"), "{label}: {}", error.message);
+            }
+            other => panic!("expected validation error for {label}, got {other:?}"),
+        }
+    }
+
+    let no_thread = h
+        .engine
+        .enqueue_wait_with_launch("quiet-dup", &["A100".to_string()], false, 600, 10, None, None, None, 100.0)
+        .unwrap();
+    let quiet_id = no_thread["wait_id"].as_str().unwrap().to_string();
+    let hijacked = h.engine.enqueue_wait_with_launch(
+        "quiet-dup",
+        &["A100".to_string()],
+        false,
+        600,
+        10,
+        Some("thread-new"),
+        None,
+        None,
+        101.0,
+    );
+    match hijacked {
+        Err(ToolError::Validation(error)) => {
+            assert!(error.message.contains(&quiet_id), "{}", error.message);
+            assert!(error.message.contains("notify_thread"), "{}", error.message);
+        }
+        other => panic!("expected validation error when adding thread to threadless wait, got {other:?}"),
+    }
+}

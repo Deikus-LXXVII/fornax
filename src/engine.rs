@@ -236,6 +236,33 @@ fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Re
     Ok(())
 }
 
+fn stored_json_matches(stored: Option<&str>, expected: Option<&Value>) -> bool {
+    match (stored, expected) {
+        (None, None) => true,
+        (Some(raw), Some(value)) => serde_json::from_str::<Value>(raw).ok().as_ref() == Some(value),
+        _ => false,
+    }
+}
+
+fn queued_wait_differences(
+    existing: &WaitRow,
+    notify_thread: Option<&str>,
+    launch_value: Option<&Value>,
+    preflight: Option<&Value>,
+) -> Vec<&'static str> {
+    let mut differences = Vec::new();
+    if existing.notify_thread.as_deref() != notify_thread {
+        differences.push("notify_thread");
+    }
+    if !stored_json_matches(existing.launch_json.as_deref(), launch_value) {
+        differences.push("launch");
+    }
+    if !stored_json_matches(existing.preflight_json.as_deref(), preflight) {
+        differences.push("preflight");
+    }
+    differences
+}
+
 impl Engine {
     pub fn new(
         cfg: Config,
@@ -1053,7 +1080,21 @@ impl Engine {
         } else {
             "Queued without a T3 thread id (T3CODE_THREAD_ID was unset). Check fornax_overview or fornax_job_status later; never sleep on a timer."
         };
+        let launch_value = launch.map(QueuedLaunch::to_json);
         if let Some(existing) = self.store.find_queued_wait_for_session(session)? {
+            let differences = queued_wait_differences(&existing, notify_thread, launch_value.as_ref(), preflight);
+            if !differences.is_empty() {
+                let summary = differences.join(", ");
+                return Err(CapabilityValidationError::new(
+                    "wait_already_queued",
+                    format!("session '{session}' already has queued wait '{}' with different {summary}", existing.wait_id),
+                    "session",
+                    json!(session),
+                    json!({"existing_wait_id": existing.wait_id, "different_fields": differences}),
+                    format!("Wait for '{}' to settle or choose a different session name before changing {summary}.", existing.wait_id),
+                )
+                .into());
+            }
             return Ok(json!({
                 "queued": true,
                 "already_queued": true,
@@ -1063,7 +1104,7 @@ impl Engine {
                 "message": message,
             }));
         }
-        let launch_json = launch.map(|spec| spec.to_json().to_string());
+        let launch_json = launch_value.as_ref().map(Value::to_string);
         let preflight_json = preflight.map(Value::to_string);
         let wait = self.store.enqueue_wait_with_launch(
             session,
