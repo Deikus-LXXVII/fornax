@@ -640,7 +640,7 @@ impl Engine {
                     if error == WakeError::Unauthorized {
                         self.set_login_rejected(attempted_fingerprint);
                     }
-                    self.store.record_notification_waiting_for_login(row.id, &error.summary())?;
+                    self.store.record_notification_waiting_for_login(row.id, &error.summary(), now)?;
                     outcome.waiting_for_login = true;
                     break;
                 }
