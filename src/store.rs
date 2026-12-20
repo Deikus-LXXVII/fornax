@@ -743,7 +743,7 @@ impl Store {
                 i64::from(capacity_limited),
                 (wait_sec * 100.0).round() / 100.0,
                 session_name,
-                truncate_chars(&scrub_colab_output(note), 300),
+                truncate_chars(&scrub_colab_output(note), 1250),
             ],
         )?;
         Ok(())
