@@ -9,7 +9,7 @@ Deterministic onboarding steps for AI coding agents.
 fornax doctor
 ```
 
-Confirm `"colab_ready": true` and a live `"balance_cu"`. If false, ask the user to authenticate `colab` in their browser (`colab usage`). Start `fornax-daemon` (a LaunchAgent or systemd unit) so polling, auto-stop, watchdogs, and webhooks run.
+Confirm `"colab_ready": true` and a live `"balance_cu"`. If false, ask the user to authenticate `colab` in their browser (`colab usage`). Start `fornax-daemon` (a LaunchAgent or systemd unit) so polling, auto-stop, watchdogs, artifact delivery, and T3 wake-up notifications run. Run `fornax t3-login` once so the daemon can wake agent threads via T3 MCP (approve with `full-access` for `full-access` threads), then check `fornax t3-status`.
 
 ## 2. Register the MCP server
 
@@ -31,8 +31,8 @@ Expected: 10 tools (`fornax_capabilities`, `fornax_overview`, `fornax_usage`, `f
 2. Call `fornax_usage` and `fornax_capacity` before picking tiers; `fornax_capacity` reports the best UTC window per tier.
 3. Call `fornax_wait_gpu` with an ordered fallback list. It is two steps:
    - Step 1 (no `confirm_token`): returns `confirm_token`, hardware specs, and a checklist. Nothing is allocated.
-   - Step 2: repeat the same `session`, `tiers`, `high_mem`, `async_wait` with `confirm_token` and a `preflight` object. For GPU/TPU: `micro_batch_size`, `grad_accum_steps`, `expected_vram_gb`, `gradient_checkpointing`, `precision`, `why_not_smaller_tier`. For CPU: `expected_cpu_workers`, `workload_summary`. On an 80 to 96 GB GPU, plans that leave more than 65% of VRAM unused return `preflight_warnings`; fix the plan, or add `acknowledge_underuse: true` if you really intend it.
-   - Prefer `async_wait: true` for scarce GPUs. The daemon allocates later and sends a `gpu_allocated` webhook; launch a job within 7 minutes or the VM stops itself.
+   - Step 2: repeat the same `session`, `tiers`, `high_mem`, `async_wait` (and `launch` if provided) with `confirm_token` and a `preflight` object. For GPU/TPU: `micro_batch_size`, `grad_accum_steps`, `expected_vram_gb`, `gradient_checkpointing`, `precision`, `why_not_smaller_tier`. For CPU: `expected_cpu_workers`, `workload_summary`. On an 80 to 96 GB GPU, plans that leave more than 65% of VRAM unused return `preflight_warnings`; fix the plan, or add `acknowledge_underuse: true` if you really intend it.
+   - Prefer `async_wait: true` for scarce GPUs. Pass optional `launch` (`fornax_launch_job` fields without `session` and `preflight`) so the daemon launches the job automatically on allocation (installing helper and token for an already-staged `artifacts.relay_job_id` without pulling Drive again). Fornax wakes the calling T3 thread on every event with `t3_thread_send(mode:"auto")`. Keep working or end your turn; never sleep on a timer. Without a launched job, a new VM stops itself 7 minutes after allocation.
 4. Call `fornax_launch_job` with `auto_stop: true` so finished or failed runs release the GPU. Keep the idle watchdog on.
 5. Watch `fornax_overview` (compact) and `fornax_job_status`. Act on `efficiency_hint` early (pack the micro-batch, disable `gradient_checkpointing`, add DataLoader workers) and on `diagnosis` after a crash.
 6. After a finish or failure the VM stops 2 to 7 minutes later. Use `extend_auto_stop_sec` (60 to 1800, always relative to now) on `fornax_job_status` if you need more time. There is no cancel.

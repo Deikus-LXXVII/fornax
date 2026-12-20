@@ -281,6 +281,36 @@ fn unix_health_exposes_poller_and_mcp_routes() {
 }
 
 #[test]
+fn database_adds_expiry_and_supersede_columns_to_an_existing_outbox() {
+    let dir = TempDir::new("migrate-outbox");
+    let db_path = dir.path.join("data").join("state.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table agent_notifications(id integer primary key autoincrement, created_at real not null, thread text not null,
+                kind text not null, wait_id text, job_id text, message text not null, attempts integer not null default 0,
+                next_attempt_at real, delivered_at real, delivery text, last_error text);
+             insert into agent_notifications(created_at, thread, kind, job_id, message, next_attempt_at)
+                values(10.0, 't-old', 'job_failed', 'job-old', '[fornax] #1 job_failed: legacy', 10.0);",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let store = Store::open(&db_path).unwrap();
+        let columns = store.table_columns("agent_notifications").unwrap();
+        for column in ["expired_at", "superseded_by"] {
+            assert!(columns.contains(&column.to_string()), "missing agent_notifications.{column}");
+        }
+        let rows = store.list_notifications().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "[fornax] #1 job_failed: legacy");
+        assert!(rows[0].expired_at.is_none());
+        assert_eq!(rows[0].next_attempt_at, Some(10.0));
+    }
+}
+
+#[test]
 fn database_migrates_old_schema_idempotently_with_private_permissions() {
     let dir = TempDir::new("migrate");
     let db_path = dir.path.join("data").join("state.sqlite");
@@ -313,8 +343,9 @@ fn database_migrates_old_schema_idempotently_with_private_permissions() {
         "disable_idle_watchdog",
         "idle_since_ts",
         "last_progress_hash",
-        "webhook_notified_event",
-        "webhook_notified_at",
+        "notify_thread",
+        "notified_event",
+        "notified_at",
         "diagnosis_json",
         "loss_history_json",
         "diverged_notified",
@@ -326,8 +357,41 @@ fn database_migrates_old_schema_idempotently_with_private_permissions() {
     let session_columns = store.table_columns("sessions").unwrap();
     assert!(session_columns.contains(&"auto_stop_after_ts".to_string()));
     assert!(session_columns.contains(&"auto_stop_reason".to_string()));
-    for column in ["wait_id", "session_name", "tiers_json", "high_mem", "max_wait_sec", "poll_interval_sec", "status", "created_at", "deadline_at", "last_attempt_at", "attempts", "allocated_tier", "error"] {
+    for column in [
+        "wait_id",
+        "session_name",
+        "tiers_json",
+        "high_mem",
+        "max_wait_sec",
+        "poll_interval_sec",
+        "status",
+        "created_at",
+        "deadline_at",
+        "last_attempt_at",
+        "attempts",
+        "allocated_tier",
+        "error",
+        "notify_thread",
+        "launch_json",
+        "preflight_json",
+    ] {
         assert!(store.table_columns("gpu_wait_queue").unwrap().contains(&column.to_string()), "missing gpu_wait_queue.{column}");
+    }
+    for column in [
+        "id",
+        "created_at",
+        "thread",
+        "kind",
+        "wait_id",
+        "job_id",
+        "message",
+        "attempts",
+        "next_attempt_at",
+        "delivered_at",
+        "delivery",
+        "last_error",
+    ] {
+        assert!(store.table_columns("agent_notifications").unwrap().contains(&column.to_string()), "missing agent_notifications.{column}");
     }
     for column in ["token", "request_hash", "created_at", "expires_at"] {
         assert!(store.table_columns("pending_confirmations").unwrap().contains(&column.to_string()));

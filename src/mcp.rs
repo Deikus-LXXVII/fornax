@@ -3,7 +3,8 @@ use crate::engine::Engine;
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::ipc::{self, IpcError};
 use crate::runtime::build_engine;
-use crate::tools::{call_tool, tools_list};
+use crate::tools::{call_tool_for_thread, tools_list};
+use crate::wake::NotifyThread;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -39,17 +40,31 @@ pub fn wire_to_outcome(wire: &Value) -> ToolResult<Value> {
 pub struct DirectBackend {
     cfg: Config,
     engine: Mutex<Option<Arc<Engine>>>,
+    notify_thread: Option<NotifyThread>,
 }
 
 impl DirectBackend {
     pub fn new(cfg: Config) -> Self {
-        DirectBackend { cfg, engine: Mutex::new(None) }
+        DirectBackend { cfg, engine: Mutex::new(None), notify_thread: None }
+    }
+
+    pub fn with_notify_thread(cfg: Config, notify_thread: Option<NotifyThread>) -> Self {
+        DirectBackend { cfg, engine: Mutex::new(None), notify_thread }
     }
 
     pub fn with_engine(engine: Arc<Engine>) -> Self {
         DirectBackend {
             cfg: engine.cfg.clone(),
             engine: Mutex::new(Some(engine)),
+            notify_thread: None,
+        }
+    }
+
+    pub fn with_engine_and_thread(engine: Arc<Engine>, notify_thread: Option<NotifyThread>) -> Self {
+        DirectBackend {
+            cfg: engine.cfg.clone(),
+            engine: Mutex::new(Some(engine)),
+            notify_thread,
         }
     }
 
@@ -71,20 +86,26 @@ impl ToolBackend for DirectBackend {
 
     fn call(&self, name: &str, arguments: &Value) -> ToolResult<Value> {
         let engine = self.engine().map_err(ToolError::Runtime)?;
-        call_tool(&engine, name, arguments)
+        call_tool_for_thread(&engine, name, arguments, self.notify_thread.as_ref())
     }
 }
 
 pub struct SocketBackend {
     socket: PathBuf,
     direct: DirectBackend,
+    notify_thread: Option<NotifyThread>,
 }
 
 impl SocketBackend {
     pub fn new(cfg: Config) -> Self {
+        SocketBackend::with_notify_thread(cfg, None)
+    }
+
+    pub fn with_notify_thread(cfg: Config, notify_thread: Option<NotifyThread>) -> Self {
         SocketBackend {
             socket: cfg.socket_path(),
-            direct: DirectBackend::new(cfg),
+            direct: DirectBackend::with_notify_thread(cfg, notify_thread.clone()),
+            notify_thread,
         }
     }
 }
@@ -101,7 +122,11 @@ impl ToolBackend for SocketBackend {
     }
 
     fn call(&self, name: &str, arguments: &Value) -> ToolResult<Value> {
-        let body = json!({"name": name, "arguments": arguments}).to_string();
+        let mut envelope = json!({"name": name, "arguments": arguments});
+        if let Some(thread) = &self.notify_thread {
+            envelope["notify_thread"] = json!(thread.as_str());
+        }
+        let body = envelope.to_string();
         match ipc::request(&self.socket, "POST", "/mcp/call", Some(&body), None) {
             Ok((200, response)) => {
                 let wire: Value = serde_json::from_str(&response)
@@ -195,7 +220,8 @@ pub fn serve<R: BufRead, W: Write>(reader: R, mut writer: W, backend: &dyn ToolB
 }
 
 pub fn run_stdio(cfg: Config) -> i32 {
-    let backend = SocketBackend::new(cfg);
+    let notify_thread = NotifyThread::from_env();
+    let backend = SocketBackend::with_notify_thread(cfg, notify_thread);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     match serve(stdin.lock(), stdout.lock(), &backend) {

@@ -712,6 +712,21 @@ impl Engine {
                         recorded.failures,
                         recorded.error
                     );
+                    if recorded.exhausted() {
+                        if let Ok(Some(job)) = self.store.get_job(&delivery.job_id) {
+                            let _ = self.enqueue_job_event(
+                                &job,
+                                crate::events::EventKind::DeliveryFailed,
+                                None,
+                                vec![
+                                    ("step", json!(step.as_str())),
+                                    ("error", json!(recorded.error)),
+                                    ("failures", json!(recorded.failures)),
+                                ],
+                                clock.now(),
+                            );
+                        }
+                    }
                     return Ok(DeliveryProgress::Failed);
                 }
             }

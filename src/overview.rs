@@ -1,6 +1,7 @@
 use crate::delivery::Delivery;
 use crate::engine::Engine;
 use crate::store::Store;
+use crate::wake::T3LoginState;
 use serde_json::{json, Value};
 
 fn escape_label(value: &str) -> String {
@@ -142,6 +143,7 @@ pub fn full_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Error
     let running = jobs.iter().filter(|job| job.status == "running").count();
     let waits = engine.store.list_waits(true)?;
     let deliveries = engine.store.list_deliveries()?;
+    let t3_state = engine.t3_login_state(now);
     let mut job_payloads: Vec<Value> = Vec::new();
     for job in jobs.iter().take(30) {
         let mut payload = job.to_json(now);
@@ -153,10 +155,11 @@ pub fn full_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Error
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "ts": now,
+        "t3_login": t3_state.overview_value(),
         "usage": engine.store.latest_usage()?,
         "active_sessions_count": sessions.len(),
         "active_jobs_count": running,
-        "attention": attention_entries(&deliveries, now),
+        "attention": attention_entries(&deliveries, &t3_state, now),
         "journal_write_failures": engine.journal_write_failures(),
         "sessions": sessions.iter().map(|session| session.to_json(now)).collect::<Vec<_>>(),
         "jobs": job_payloads,
@@ -166,8 +169,12 @@ pub fn full_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Error
     }))
 }
 
-pub fn attention_entries(deliveries: &[Delivery], now: f64) -> Vec<Value> {
-    deliveries.iter().filter_map(|delivery| delivery.attention_entry(now)).collect()
+pub fn attention_entries(deliveries: &[Delivery], t3_state: &T3LoginState, now: f64) -> Vec<Value> {
+    let mut entries: Vec<Value> = deliveries.iter().filter_map(|delivery| delivery.attention_entry(now)).collect();
+    if let Some(entry) = t3_state.attention_entry() {
+        entries.push(entry);
+    }
+    entries
 }
 
 pub const COMPACT_OVERVIEW_BUDGET: usize = 1400;
@@ -207,7 +214,8 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
     let waits = engine.store.list_waits(true)?;
     let usage = engine.store.latest_usage()?;
     let deliveries = engine.store.list_deliveries()?;
-    let mut attention_list = attention_entries(&deliveries, now);
+    let t3_state = engine.t3_login_state(now);
+    let mut attention_list = attention_entries(&deliveries, &t3_state, now);
     let mut hidden_attention = attention_list.len().saturating_sub(MAX_COMPACT_ATTENTION);
     attention_list.truncate(MAX_COMPACT_ATTENTION);
 
@@ -269,6 +277,7 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
     loop {
         let candidate = drop_nulls(json!({
             "v": env!("CARGO_PKG_VERSION"),
+            "t3_login": t3_state.overview_value(),
             "cu": usage.as_ref().and_then(|found| found["balance_cu"].as_f64()).map(|value| round_to(value, 1)),
             "vms": vm_entries,
             "jobs": job_entries,

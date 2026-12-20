@@ -93,7 +93,8 @@ fn daemon_engine(env: &CliEnv, sessions: Vec<fornax::colab::LiveSession>) -> (Ar
     let daemon_cfg = Config::for_data_dir(state_dir.path.join("data"), "fake-colab");
     let store = Arc::new(Store::open(&daemon_cfg.db_path()).unwrap());
     let colab = FakeColab::new(sessions);
-    let engine = Arc::new(Engine::new(daemon_cfg, colab.clone(), store, FakeNotifier::new(true)));
+    let t3_login = fornax::wake::MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+    let engine = Arc::new(Engine::new(daemon_cfg, colab.clone(), store, t3_login, FakeThreadWaker::new()));
     let daemon = Daemon::start(&env.cfg, engine.clone());
     (engine, colab, daemon, state_dir)
 }

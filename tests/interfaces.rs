@@ -7,8 +7,9 @@ use fornax::config::Config;
 use fornax::errors::ToolError;
 use fornax::mcp::{handle_request, DirectBackend};
 use fornax::overview::{compact_overview, COMPACT_OVERVIEW_BUDGET};
-use fornax::tools::call_tool;
+use fornax::tools::{call_tool, call_tool_for_thread};
 use fornax::waiter::{wait_for_runtime, WaitRequest};
+use fornax::wake::NotifyThread;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -246,16 +247,21 @@ fn cpu_flow_uses_cpu_preflight_contract() {
 #[test]
 fn async_wait_queues_after_confirmation_and_daemon_allocates_with_seven_minute_net() {
     let h = harness(vec![]);
+    let thread = NotifyThread::parse(TEST_THREAD_ID).unwrap();
     let request = wait_args(json!({"async_wait": true, "max_wait_sec": 43200, "poll_interval_sec": 20}));
-    let token = call_tool(&h.engine, "fornax_wait_gpu", &request).unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let token = call_tool_for_thread(&h.engine, "fornax_wait_gpu", &request, Some(&thread)).unwrap()["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(h.engine.store.list_waits(false).unwrap().is_empty());
     let mut confirmed = request.clone();
     confirmed["confirm_token"] = json!(token);
     confirmed["preflight"] = good_preflight();
-    let queued = call_tool(&h.engine, "fornax_wait_gpu", &confirmed).unwrap();
+    let queued = call_tool_for_thread(&h.engine, "fornax_wait_gpu", &confirmed, Some(&thread)).unwrap();
     assert_eq!(queued["queued"], json!(true));
     assert_eq!(queued["session"], "train-a");
     assert_eq!(queued["tiers"], json!(["A100", "L4"]));
+    assert!(queued["message"].as_str().unwrap().contains("never sleep on a timer"));
     assert!(queued["warning"].as_str().unwrap().contains("fornax-daemon"));
     let wait_id = queued["wait_id"].as_str().unwrap().to_string();
     assert_eq!(h.colab.with(|state| state.create_calls.len()), 0);
@@ -266,6 +272,7 @@ fn async_wait_queues_after_confirmation_and_daemon_allocates_with_seven_minute_n
         state.create_seq.push_back(busy("HTTP 503 Service Unavailable"));
     });
     let wait_row = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
+    assert_eq!(wait_row.notify_thread.as_deref(), Some(TEST_THREAD_ID));
     let start = wait_row.created_at;
     assert_eq!(wait_row.deadline_at, start + 43_200.0);
     h.engine.process_queue_at(start + 1.0).unwrap();
@@ -273,16 +280,18 @@ fn async_wait_queues_after_confirmation_and_daemon_allocates_with_seven_minute_n
     assert_eq!(still_queued.status, "queued");
     assert_eq!(still_queued.attempts, 1);
     assert_eq!(h.engine.process_queue_at(start + 5.0).unwrap(), 0, "respects poll_interval_sec");
-    assert_eq!(h.notifier.names().len(), 0);
+    h.engine.deliver_due_notifications(start + 5.0).unwrap();
+    assert_eq!(h.waker.names().len(), 0);
 
     let allocate_at = start + 30.0;
     h.engine.process_queue_at(allocate_at).unwrap();
+    h.engine.deliver_due_notifications(allocate_at).unwrap();
     let done = h.engine.store.get_wait(&wait_id).unwrap().unwrap();
     assert_eq!(done.status, "allocated");
     assert_eq!(done.allocated_tier.as_deref(), Some("A100"));
     let session = h.engine.store.get_session("train-a").unwrap().unwrap();
     assert_eq!(session.auto_stop_after_ts, Some(allocate_at + 420.0));
-    let event = h.notifier.find("gpu_allocated").expect("gpu_allocated webhook");
+    let event = h.waker.find("gpu_allocated").expect("gpu_allocated notification");
     assert_eq!(event["wait_id"], json!(wait_id));
     assert_eq!(event["session"], "train-a");
     assert_eq!(event["accelerator"], "A100");
@@ -308,9 +317,12 @@ fn launching_a_job_cancels_the_unclaimed_session_safety_net() {
 }
 
 #[test]
-fn async_queue_reports_timeout_and_failure_webhooks() {
+fn async_queue_reports_timeout_and_failure_notifications() {
     let h = harness(vec![]);
-    let wait = h.engine.enqueue_wait("slow", &["A100".to_string()], false, 30, 10, 0.0).unwrap();
+    let wait = h
+        .engine
+        .enqueue_wait_with_launch("slow", &["A100".to_string()], false, 30, 10, Some(TEST_THREAD_ID), None, None, 0.0)
+        .unwrap();
     let wait_id = wait["wait_id"].as_str().unwrap().to_string();
     let created = h.engine.store.get_wait(&wait_id).unwrap().unwrap().created_at;
     h.colab.with(|state| {
@@ -322,12 +334,16 @@ fn async_queue_reports_timeout_and_failure_webhooks() {
     h.engine.process_queue_at(created + 15.0).unwrap();
     assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "queued");
     h.engine.process_queue_at(created + 31.0).unwrap();
+    h.engine.deliver_due_notifications(created + 31.0).unwrap();
     assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "timed_out");
-    let timed_out = h.notifier.find("gpu_wait_timed_out").unwrap();
+    let timed_out = h.waker.find("gpu_wait_timed_out").unwrap();
     assert_eq!(timed_out["wait_id"], json!(wait_id));
     assert_eq!(timed_out["status"], "timed_out");
 
-    let failing = h.engine.enqueue_wait("denied", &["T4".to_string()], false, 600, 10, 0.0).unwrap();
+    let failing = h
+        .engine
+        .enqueue_wait_with_launch("denied", &["T4".to_string()], false, 600, 10, Some(TEST_THREAD_ID), None, None, 0.0)
+        .unwrap();
     let failing_id = failing["wait_id"].as_str().unwrap().to_string();
     let failing_created = h.engine.store.get_wait(&failing_id).unwrap().unwrap().created_at;
     h.colab.with(|state| {
@@ -341,10 +357,11 @@ fn async_queue_reports_timeout_and_failure_webhooks() {
         });
     });
     h.engine.process_queue_at(failing_created + 1.0).unwrap();
+    h.engine.deliver_due_notifications(failing_created + 1.0).unwrap();
     let row = h.engine.store.get_wait(&failing_id).unwrap().unwrap();
     assert_eq!(row.status, "failed");
     assert!(row.error.unwrap().contains("auth_required"));
-    assert_eq!(h.notifier.count("gpu_wait_failed"), 1);
+    assert_eq!(h.waker.count("gpu_wait_failed"), 1);
 
     let again = h.engine.enqueue_wait("slow2", &["T4".to_string()], false, 600, 10, 0.0).unwrap();
     let duplicate = h.engine.enqueue_wait("slow2", &["T4".to_string()], false, 600, 10, 0.0).unwrap();

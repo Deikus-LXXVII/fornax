@@ -6,11 +6,12 @@ use crate::overview::{compact_overview, full_overview};
 use crate::plan::{plan_job, PlanRequest};
 use crate::relay_client::{run_action, RELAY_ACTIONS};
 use crate::preflight::{
-    checklist, request_hash, spec_entries, underuse_warnings, validate_preflight,
+    checklist, request_hash_with_launch, spec_entries, underuse_warnings, validate_preflight, QueuedLaunch,
 };
 use crate::store::{ConfirmationFailure, CONFIRMATION_TTL_SEC};
 use crate::util::now_ts;
 use crate::waiter::{ensure_runtime_request_valid, wait_for_runtime, WaitRequest};
+use crate::wake::NotifyThread;
 use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -22,7 +23,56 @@ fn empty_schema() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
+fn launch_properties(include_session_and_preflight: bool) -> Map<String, Value> {
+    let mut properties = Map::new();
+    if include_session_and_preflight {
+        properties.insert("session".to_string(), json!({"type": "string", "minLength": 1}));
+    }
+    properties.insert("name".to_string(), json!({"type": "string", "minLength": 1}));
+    properties.insert("command".to_string(), json!({"type": "string", "minLength": 1}));
+    properties.insert("progress_path".to_string(), json!({"type": "string", "default": ""}));
+    properties.insert("log_path".to_string(), json!({"type": "string", "default": ""}));
+    properties.insert(
+        "proc_pattern".to_string(),
+        json!({"type": "string", "default": "", "description": "Optional linear-time regex for the job process; empty tracks the launched PID/PGID."}),
+    );
+    properties.insert(
+        "auto_stop".to_string(),
+        json!({"type": "boolean", "default": true, "description": "Stop the VM after the job ends. Defaults to true; false keeps billing until you stop the session and returns a warning."}),
+    );
+    properties.insert(
+        "disable_idle_watchdog".to_string(),
+        json!({"type": "boolean", "default": false, "description": "Strongly discouraged: turns off the 5-minute idle watchdog."}),
+    );
+    properties.insert(
+        "artifacts".to_string(),
+        json!({
+            "type": "object",
+            "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (required: a relay job already staged with fornax_relay; queued waits install its helper and token on allocation without pulling Drive again), sync_on_finish (default true)}.",
+        }),
+    );
+    if include_session_and_preflight {
+        properties.insert(
+            "preflight".to_string(),
+            json!({
+                "type": "object",
+                "description": "Optional. The same preflight object passed to fornax_wait_gpu (micro_batch_size, grad_accum_steps, expected_vram_gb, gradient_checkpointing, precision, why_not_smaller_tier). Kept with the job and written into its experiment card.",
+            }),
+        );
+    }
+    properties.insert(
+        "experiment".to_string(),
+        json!({
+            "type": "object",
+            "description": "Optional experiment metadata for the card: experiment_id, parent_experiment_id, project_id, thread_id, precision, micro_batch_size, dataset_digest, script_path or script_digest (default: SHA-256 of command), high_mem.",
+        }),
+    );
+    properties
+}
+
 fn build_tools() -> Vec<Value> {
+    let launch_job_props = Value::Object(launch_properties(true));
+    let queued_launch_props = Value::Object(launch_properties(false));
     vec![
         json!({
             "name": "fornax_capabilities",
@@ -31,7 +81,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_overview",
-            "description": "Compact snapshot: compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits, and an attention list of jobs whose artifact delivery failed or whose relay copy expires within 24 hours. verbose=true returns the full dump.",
+            "description": "Compact snapshot: t3_login state (missing, expired, rejected, or days left), compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits, and an attention list for failed deliveries, relay copies expiring within 24 hours, or T3 login expiring within 3 days. verbose=true returns the full dump.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -57,7 +107,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_wait_gpu",
-            "description": "Allocate a Colab runtime with ordered tier fallback. Two steps: the first call validates and returns a confirm_token plus a checklist; the second call repeats the same parameters with confirm_token and a structured preflight object. high_mem is valid only for CPU, T4, A100. async_wait=true queues the wait in the daemon (up to 12h) and returns immediately; a gpu_allocated webhook follows and the VM auto-stops 7 minutes later unless a job is launched.",
+            "description": "Allocate a Colab runtime with ordered tier fallback. Two steps: the first call validates and returns a confirm_token plus a checklist; the second call repeats the same parameters with confirm_token and a structured preflight object. high_mem is valid only for CPU, T4, A100. async_wait=true queues the wait in the daemon (up to 12h) and returns immediately; optional launch makes the daemon launch the job on allocation (installing the helper and token for an already-staged artifacts.relay_job_id without pulling Drive again). Fornax wakes the calling T3 thread on every event with t3_thread_send(mode:\"auto\"). Keep working or end your turn; never sleep on a timer. Without a launched job, a new VM auto-stops 7 minutes later.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -77,6 +127,13 @@ fn build_tools() -> Vec<Value> {
                         "type": "object",
                         "description": "Required with confirm_token. GPU/TPU: micro_batch_size>=1, grad_accum_steps>=1, expected_vram_gb>0, gradient_checkpointing, precision (bf16|fp16|fp32|fp8|int4|int8), why_not_smaller_tier. CPU: expected_cpu_workers>=1, workload_summary. Add acknowledge_underuse=true to proceed after an underuse warning on an 80-96 GB GPU.",
                     },
+                    "launch": {
+                        "type": "object",
+                        "description": "Optional with async_wait=true only: fornax_launch_job arguments without session and preflight. The daemon launches this job when the GPU arrives (new or reused session) using the wait's preflight and calling T3 thread.",
+                        "properties": queued_launch_props,
+                        "required": ["name", "command"],
+                        "additionalProperties": false,
+                    },
                 },
                 "required": ["session", "tiers"],
                 "additionalProperties": false,
@@ -84,31 +141,10 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_launch_job",
-            "description": "Launch a detached command on an active session with progress monitoring, idle and divergence watchdogs, and auto_stop (default true). Optional artifacts makes fornax deliver the job's output files: after the job exits the daemon uploads output_dir to the relay, checks every required glob matched a file, lets the VM stop, then syncs to Drive and cleans the relay only after hash verification. The relay job must already be staged on the session. Delivery state appears in fornax_job_status and fornax_overview.",
+            "description": "Launch a detached command on an active session with progress monitoring, idle and divergence watchdogs, and auto_stop (default true). Fornax records the calling T3 thread and wakes it on job and delivery events with t3_thread_send(mode:\"auto\"). Optional artifacts makes fornax deliver the job's output files: after the job exits the daemon uploads output_dir to the relay, checks every required glob matched a file, lets the VM stop, then syncs to Drive and cleans the relay only after hash verification. The relay job must already be staged on the session. Delivery state appears in fornax_job_status and fornax_overview.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "session": {"type": "string", "minLength": 1},
-                    "name": {"type": "string", "minLength": 1},
-                    "command": {"type": "string", "minLength": 1},
-                    "progress_path": {"type": "string", "default": ""},
-                    "log_path": {"type": "string", "default": ""},
-                    "proc_pattern": {"type": "string", "default": "", "description": "Optional linear-time regex for the job process; empty tracks the launched PID/PGID."},
-                    "auto_stop": {"type": "boolean", "default": true, "description": "Stop the VM after the job ends. Defaults to true; false keeps billing until you stop the session and returns a warning."},
-                    "disable_idle_watchdog": {"type": "boolean", "default": false, "description": "Strongly discouraged: turns off the 5-minute idle watchdog."},
-                    "artifacts": {
-                        "type": "object",
-                        "description": "Output delivery: {output_dir (absolute VM path, required), required (globs relative to output_dir that must each match a file), drive_dest (Drive path, required unless sync_on_finish=false), relay_job_id (required: a relay job already staged on this session with a token that stays valid for at least an hour, and not used by another unsettled delivery), sync_on_finish (default true)}.",
-                    },
-                    "preflight": {
-                        "type": "object",
-                        "description": "Optional. The same preflight object passed to fornax_wait_gpu (micro_batch_size, grad_accum_steps, expected_vram_gb, gradient_checkpointing, precision, why_not_smaller_tier). Kept with the job and written into its experiment card.",
-                    },
-                    "experiment": {
-                        "type": "object",
-                        "description": "Optional experiment metadata for the card: experiment_id, parent_experiment_id, project_id, thread_id, precision, micro_batch_size, dataset_digest, script_path or script_digest (default: SHA-256 of command), high_mem.",
-                    },
-                },
+                "properties": launch_job_props,
                 "required": ["session", "name", "command"],
                 "additionalProperties": false,
             },
@@ -236,7 +272,7 @@ fn invalid_confirm_token(token: &str, failure: &ConfirmationFailure) -> Capabili
         ),
         ConfirmationFailure::Mismatch => (
             "confirm_token does not match this request",
-            "Repeat the exact same session, tiers, high_mem, async_wait, max_wait_sec, and poll_interval_sec that produced the token, or request a new token.",
+            "Repeat the exact same session, tiers, high_mem, async_wait, max_wait_sec, poll_interval_sec, and launch that produced the token, or request a new token.",
         ),
     };
     CapabilityValidationError::new(
@@ -244,12 +280,17 @@ fn invalid_confirm_token(token: &str, failure: &ConfirmationFailure) -> Capabili
         message,
         "confirm_token",
         json!(token),
-        json!("single-use token from the first fornax_wait_gpu call with identical session, tiers, high_mem, async_wait, max_wait_sec, poll_interval_sec (valid 10 minutes)"),
+        json!("single-use token from the first fornax_wait_gpu call with identical session, tiers, high_mem, async_wait, max_wait_sec, poll_interval_sec, launch (valid 10 minutes)"),
         hint,
     )
 }
 
-fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<Value> {
+fn wait_gpu(
+    engine: &Engine,
+    args: &Map<String, Value>,
+    notify_thread: Option<&NotifyThread>,
+    now: f64,
+) -> ToolResult<Value> {
     let tiers: Vec<String> = args
         .get("tiers")
         .and_then(Value::as_array)
@@ -259,9 +300,34 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
     let async_wait = arg_bool(args, "async_wait", false);
     let max_wait = arg_i64(args, "max_wait_sec").unwrap_or(900);
     let poll_interval = arg_i64(args, "poll_interval_sec").unwrap_or(45);
+    let launch = match args.get("launch").filter(|value| !value.is_null()) {
+        Some(raw) => {
+            if !async_wait {
+                return Err(CapabilityValidationError::new(
+                    "invalid_parameter_value",
+                    "launch requires async_wait=true",
+                    "launch",
+                    raw.clone(),
+                    json!("launch object only when async_wait=true"),
+                    "Set async_wait=true to queue a launch, or allocate first and call fornax_launch_job.",
+                )
+                .into());
+            }
+            Some(QueuedLaunch::parse_value(raw)?)
+        }
+        None => None,
+    };
     let (session, ordered) =
         ensure_runtime_request_valid(engine.colab.as_ref(), arg_str(args, "session"), &tiers, high_mem)?;
-    let hash = request_hash(&session, &ordered, high_mem, async_wait, max_wait, poll_interval);
+    let hash = request_hash_with_launch(
+        &session,
+        &ordered,
+        high_mem,
+        async_wait,
+        max_wait,
+        poll_interval,
+        launch.as_ref(),
+    );
     let confirm_token = arg_str(args, "confirm_token").trim().to_string();
 
     if confirm_token.is_empty() {
@@ -271,19 +337,23 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
             .latest_usage()?
             .map(|usage| usage["rates_cu_per_hour"].clone())
             .unwrap_or_else(|| json!({}));
+        let mut requested = json!({
+            "session": session,
+            "tiers": ordered,
+            "high_mem": high_mem,
+            "async_wait": async_wait,
+            "max_wait_sec": max_wait,
+            "poll_interval_sec": poll_interval,
+            "specs": spec_entries(&ordered, &rates),
+        });
+        if let Some(launch) = &launch {
+            requested["launch"] = launch.to_json();
+        }
         return Ok(json!({
             "confirmation_required": true,
             "confirm_token": token,
             "expires_in_sec": CONFIRMATION_TTL_SEC as i64,
-            "requested": {
-                "session": session,
-                "tiers": ordered,
-                "high_mem": high_mem,
-                "async_wait": async_wait,
-                "max_wait_sec": max_wait,
-                "poll_interval_sec": poll_interval,
-                "specs": spec_entries(&ordered, &rates),
-            },
+            "requested": requested,
             "checklist": checklist(&ordered),
         }));
     }
@@ -307,12 +377,23 @@ fn wait_gpu(engine: &Engine, args: &Map<String, Value>, now: f64) -> ToolResult<
         return Err(invalid_confirm_token(&confirm_token, &ConfirmationFailure::Unknown).into());
     }
 
+    let preflight_json = preflight.to_json();
     let mut result = if async_wait {
-        engine.enqueue_wait(&session, &ordered, high_mem, max_wait, poll_interval, now)?
+        engine.enqueue_wait_with_launch(
+            &session,
+            &ordered,
+            high_mem,
+            max_wait,
+            poll_interval,
+            notify_thread.map(NotifyThread::as_str),
+            launch.as_ref(),
+            Some(&preflight_json),
+            now,
+        )?
     } else {
         run_sync_wait(engine, &session, &ordered, high_mem, max_wait, poll_interval)?
     };
-    result["preflight"] = preflight.to_json();
+    result["preflight"] = preflight_json;
     if !warnings.is_empty() {
         result["preflight_warnings"] = json!(warnings);
         result["preflight_acknowledged"] = json!(true);
@@ -343,6 +424,15 @@ pub fn run_sync_wait(
 }
 
 pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<Value> {
+    call_tool_for_thread(engine, name, arguments, None)
+}
+
+pub fn call_tool_for_thread(
+    engine: &Engine,
+    name: &str,
+    arguments: &Value,
+    notify_thread: Option<&NotifyThread>,
+) -> ToolResult<Value> {
     let schema = find_tool(name).ok_or_else(|| ToolError::from(unknown_tool(name)))?;
     let args = validate_tool_arguments(schema, arguments)?;
     let now = now_ts();
@@ -372,21 +462,23 @@ pub fn call_tool(engine: &Engine, name: &str, arguments: &Value) -> ToolResult<V
             let sessions = engine.store.list_sessions(true)?;
             Ok(json!({"sessions": sessions.iter().map(|session| session.to_json(now)).collect::<Vec<_>>()}))
         }
-        "fornax_wait_gpu" => wait_gpu(engine, &args, now),
+        "fornax_wait_gpu" => wait_gpu(engine, &args, notify_thread, now),
         "fornax_launch_job" => {
-            let auto_stop = arg_bool(&args, "auto_stop", true);
+            let queued = QueuedLaunch::parse_map(&args, true)?;
+            let auto_stop = queued.auto_stop;
             let mut launched = engine.launch_job(LaunchArgs {
                 session: arg_str(&args, "session").to_string(),
-                name: arg_str(&args, "name").to_string(),
-                command: arg_str(&args, "command").to_string(),
-                progress_path: arg_str(&args, "progress_path").to_string(),
-                log_path: arg_str(&args, "log_path").to_string(),
-                proc_pattern: arg_str(&args, "proc_pattern").to_string(),
+                name: queued.name,
+                command: queued.command,
+                progress_path: queued.progress_path,
+                log_path: queued.log_path,
+                proc_pattern: queued.proc_pattern,
                 auto_stop,
-                disable_idle_watchdog: arg_bool(&args, "disable_idle_watchdog", false),
+                disable_idle_watchdog: queued.disable_idle_watchdog,
                 preflight: args.get("preflight").cloned(),
-                artifacts: args.get("artifacts").cloned(),
-                experiment: args.get("experiment").cloned(),
+                artifacts: queued.artifacts,
+                experiment: queued.experiment,
+                notify_thread: notify_thread.map(|thread| thread.as_str().to_string()),
             })?;
             if !auto_stop {
                 append_warning(&mut launched, AUTO_STOP_DISABLED_WARNING);

@@ -3,8 +3,7 @@ use crate::engine::Engine;
 use crate::ipc;
 use crate::runtime::build_engine;
 use crate::server::{serve_connection, Origin, ServerContext, LOOPBACK_HOSTS};
-use crate::util::{iso_utc, now_ts};
-use crate::webhook::keychain_secret;
+use crate::util::{iso_utc, keychain_secret, now_ts};
 use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -191,6 +190,21 @@ fn delivery_loop(engine: Arc<Engine>, stop: Arc<AtomicBool>, log: Arc<DaemonLog>
     }
 }
 
+fn notification_loop(engine: Arc<Engine>, stop: Arc<AtomicBool>, log: Arc<DaemonLog>) {
+    while !stop.load(Ordering::SeqCst) {
+        let now = now_ts();
+        let waiting_for_login = match engine.deliver_due_notifications(now) {
+            Ok(outcome) => outcome.waiting_for_login,
+            Err(error) => {
+                log.write(&format!("notification error: {error}"));
+                false
+            }
+        };
+        let pause = engine.next_notification_wait(now_ts(), waiting_for_login);
+        engine.notification_waker.wait(pause);
+    }
+}
+
 pub fn run_daemon(cfg: Config) -> Result<(), String> {
     let auth_token = resolve_auth_token();
     let hosts: Vec<String> = cfg
@@ -242,6 +256,10 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
         let (engine, stop, log) = (engine.clone(), stop.clone(), log.clone());
         handles.push(thread::spawn(move || delivery_loop(engine, stop, log)));
     }
+    {
+        let (engine, stop, log) = (engine.clone(), stop.clone(), log.clone());
+        handles.push(thread::spawn(move || notification_loop(engine, stop, log)));
+    }
 
     let banner = format!(
         "fornax-daemon {} listening on {} port {} socket={} db={}",
@@ -261,6 +279,7 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
     engine.waker.wake();
     engine.queue_waker.wake();
     engine.delivery_waker.wake();
+    engine.notification_waker.wake();
     for handle in handles {
         let _ = handle.join();
     }
