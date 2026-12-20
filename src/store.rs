@@ -628,6 +628,25 @@ pub struct Activity {
     pub active_vms: i64,
 }
 
+pub struct NotificationClaim<'a> {
+    store: &'a Store,
+    row: NotificationRow,
+}
+
+impl std::ops::Deref for NotificationClaim<'_> {
+    type Target = NotificationRow;
+
+    fn deref(&self) -> &NotificationRow {
+        &self.row
+    }
+}
+
+impl Drop for NotificationClaim<'_> {
+    fn drop(&mut self) {
+        self.store.claimed_notifications().remove(&self.row.id);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmationFailure {
     Unknown,
@@ -1804,7 +1823,7 @@ impl Store {
             )
     }
 
-    pub fn claim_notification(&self, id: i64) -> DbResult<Option<NotificationRow>> {
+    pub fn claim_notification(&self, id: i64) -> DbResult<Option<NotificationClaim<'_>>> {
         let conn = self.conn();
         let row = conn
             .query_row(
@@ -1813,15 +1832,14 @@ impl Store {
                 NotificationRow::from_row,
             )
             .optional()?;
-        if row.is_some() {
-            self.claimed_notifications().insert(id);
-        }
-        Ok(row)
+        Ok(row.map(|row| {
+            self.claimed_notifications().insert(row.id);
+            NotificationClaim { store: self, row }
+        }))
     }
 
     pub fn mark_notification_delivered(&self, id: i64, delivery: crate::wake::Delivery, now: f64) -> DbResult<()> {
         let conn = self.conn();
-        self.claimed_notifications().remove(&id);
         conn.execute(
             "update agent_notifications set attempts=attempts+1, next_attempt_at=null, delivered_at=?, delivery=?, last_error=null where id=?",
             params![now, delivery.as_str(), id],
@@ -1831,7 +1849,6 @@ impl Store {
 
     pub fn record_notification_waiting_for_login(&self, id: i64, error: &str, now: f64) -> DbResult<()> {
         let conn = self.conn();
-        self.claimed_notifications().remove(&id);
         if expire_superseded_notification(&conn, id, error, now)? {
             return Ok(());
         }
@@ -1844,7 +1861,6 @@ impl Store {
 
     pub fn record_notification_failure(&self, id: i64, error: &str, now: f64) -> DbResult<Option<Option<f64>>> {
         let conn = self.conn();
-        self.claimed_notifications().remove(&id);
         if expire_superseded_notification(&conn, id, error, now)? {
             return Ok(Some(None));
         }
