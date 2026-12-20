@@ -626,7 +626,6 @@ impl Engine {
                     continue;
                 }
             };
-            let attempted_fingerprint = self.t3_login_store.load().map(|login| login.fingerprint());
             match self.thread_waker.wake(&thread, &row.message) {
                 Ok(delivery) => {
                     self.set_login_rejected(None);
@@ -636,9 +635,9 @@ impl Engine {
                     }
                     outcome.delivered += 1;
                 }
-                Err(error @ (WakeError::LoginMissing | WakeError::LoginExpired | WakeError::Unauthorized)) => {
-                    if error == WakeError::Unauthorized {
-                        self.set_login_rejected(attempted_fingerprint);
+                Err(error @ (WakeError::LoginMissing | WakeError::LoginExpired | WakeError::Unauthorized { .. })) => {
+                    if let WakeError::Unauthorized { login_fingerprint } = &error {
+                        self.set_login_rejected(Some(login_fingerprint.clone()));
                     }
                     self.store.record_notification_waiting_for_login(row.id, &error.summary(), now)?;
                     outcome.waiting_for_login = true;

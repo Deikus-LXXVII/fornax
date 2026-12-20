@@ -442,7 +442,7 @@ impl Delivery {
 pub enum WakeError {
     LoginMissing,
     LoginExpired,
-    Unauthorized,
+    Unauthorized { login_fingerprint: String },
     ToolFailed(String, String),
     Unreachable(String),
 }
@@ -452,7 +452,7 @@ impl WakeError {
         match self {
             WakeError::LoginMissing => "login_missing: run fornax t3-login".to_string(),
             WakeError::LoginExpired => "login_expired: run fornax t3-login".to_string(),
-            WakeError::Unauthorized => "unauthorized: T3 rejected the login token; run fornax t3-login".to_string(),
+            WakeError::Unauthorized { .. } => "unauthorized: T3 rejected the login token; run fornax t3-login".to_string(),
             WakeError::ToolFailed(code, message) => truncate_chars(&scrub_secrets(&format!("{code}: {message}")), 400),
             WakeError::Unreachable(detail) => truncate_chars(&scrub_secrets(&format!("unreachable: {detail}")), 400),
         }
@@ -715,13 +715,13 @@ impl T3McpWaker {
         &self,
         agent: &ureq::Agent,
         mcp_url: &str,
-        access_token: &str,
+        login: &T3Login,
         session_id: Option<&str>,
         body: &Value,
     ) -> Result<(Option<String>, String, String), WakeError> {
         let mut request = agent
             .post(mcp_url)
-            .set("Authorization", &format!("Bearer {access_token}"))
+            .set("Authorization", &format!("Bearer {}", login.access_token))
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
             .set("mcp-protocol-version", T3_MCP_PROTOCOL_VERSION);
@@ -743,7 +743,7 @@ impl T3McpWaker {
             }
             Err(ureq::Error::Status(401, _)) => {
                 self.store.invalidate();
-                Err(WakeError::Unauthorized)
+                Err(WakeError::Unauthorized { login_fingerprint: login.fingerprint() })
             }
             Err(ureq::Error::Status(status, response)) => {
                 let body = response.into_string().unwrap_or_default();
@@ -784,14 +784,14 @@ impl ThreadWaker for T3McpWaker {
                 "clientInfo": {"name": "fornax", "version": env!("CARGO_PKG_VERSION")},
             },
         });
-        let (session_id, init_type, init_text) = self.post_rpc(&agent, &mcp_url, &login.access_token, None, &init_body)?;
+        let (session_id, init_type, init_text) = self.post_rpc(&agent, &mcp_url, &login, None, &init_body)?;
         let init_json = parse_mcp_body(&init_type, &init_text, Some(1)).map_err(WakeError::Unreachable)?;
         if let Some(error) = init_json.get("error") {
             return Err(rpc_error_to_wake_error(error));
         }
 
         let initialized_body = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let _ = self.post_rpc(&agent, &mcp_url, &login.access_token, session_id.as_deref(), &initialized_body)?;
+        let _ = self.post_rpc(&agent, &mcp_url, &login, session_id.as_deref(), &initialized_body)?;
 
         let call_body = json!({
             "jsonrpc": "2.0",
@@ -807,7 +807,7 @@ impl ThreadWaker for T3McpWaker {
             },
         });
         let (_, call_type, call_text) =
-            self.post_rpc(&agent, &mcp_url, &login.access_token, session_id.as_deref(), &call_body)?;
+            self.post_rpc(&agent, &mcp_url, &login, session_id.as_deref(), &call_body)?;
         let call_json = parse_mcp_body(&call_type, &call_text, Some(2)).map_err(WakeError::Unreachable)?;
         if let Some(error) = call_json.get("error") {
             return Err(rpc_error_to_wake_error(error));

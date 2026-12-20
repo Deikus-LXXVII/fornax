@@ -622,7 +622,10 @@ fn t3_mcp_waker_handles_json_sse_401_escalation_and_login_states() {
         access_token: ok_token.clone(),
         expires_at: 9999.0,
     }));
-    assert_eq!(waker.wake(&thread, "hi"), Err(WakeError::Unauthorized));
+    assert_eq!(
+        waker.wake(&thread, "hi"),
+        Err(WakeError::Unauthorized { login_fingerprint: store.load().unwrap().fingerprint() })
+    );
     let _ = unauth_stub.finish();
 
     let denied_stub = StubHttpServer::start(3, |_, index| match index {
@@ -1334,13 +1337,17 @@ fn settle_wait_rolls_back_atomically_and_adds_followup_when_initial_row_already_
     assert!(delivered["job_id"].as_str().is_some());
 }
 
+fn unauthorized_for(h: &Harness) -> WakeError {
+    WakeError::Unauthorized { login_fingerprint: h.t3_login.load().unwrap().fingerprint() }
+}
+
 #[test]
 fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() {
     let h = harness(vec![live("s-401", "A100")]);
     let now = fornax::util::now_ts();
     enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("j1"), now);
     enqueue_outbox_row(&h, EventKind::JobFailed, None, Some("j2"), now);
-    h.waker.set_default(Err(WakeError::Unauthorized));
+    h.waker.set_default(Err(unauthorized_for(&h)));
 
     let outcome = h.engine.deliver_due_notifications(now).unwrap();
     assert!(outcome.waiting_for_login);
@@ -1493,11 +1500,12 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
 
 #[test]
 fn superseded_row_whose_send_fails_is_never_sent_again() {
+    let refused_login = valid_test_login(fornax::util::now_ts(), 30.0);
     let failures = [
         WakeError::Unreachable("connection refused".to_string()),
         WakeError::LoginMissing,
         WakeError::LoginExpired,
-        WakeError::Unauthorized,
+        WakeError::Unauthorized { login_fingerprint: refused_login.fingerprint() },
     ];
     for failure in failures {
         let dir = TempDir::new("superseded-send");
@@ -1515,7 +1523,7 @@ fn superseded_row_whose_send_fails_is_never_sent_again() {
             pending_update: Mutex::new(Some((first.id, launched))),
             inner: inner.clone(),
         });
-        let login = MemoryT3LoginStore::new(Some(valid_test_login(fornax::util::now_ts(), 30.0)));
+        let login = MemoryT3LoginStore::new(Some(refused_login.clone()));
         let engine = Engine::new(cfg, FakeColab::new(vec![]), store.clone(), login.clone(), waker);
 
         assert_eq!(engine.deliver_due_notifications(50.0).unwrap().delivered, 0, "{failure:?}");
@@ -1536,12 +1544,72 @@ fn superseded_row_whose_send_fails_is_never_sent_again() {
     }
 }
 
+struct RotatingLoginStore {
+    origin: String,
+    issued: Mutex<u64>,
+    pinned: Mutex<Option<T3Login>>,
+}
+
+impl RotatingLoginStore {
+    fn login_with_token(&self, token: &str) -> T3Login {
+        T3Login {
+            origin: self.origin.clone(),
+            client_id: "c-rotating".to_string(),
+            access_token: token.to_string(),
+            expires_at: 9999.0,
+        }
+    }
+}
+
+impl T3LoginStore for RotatingLoginStore {
+    fn load(&self) -> Option<T3Login> {
+        if let Some(pinned) = self.pinned.lock().unwrap().clone() {
+            return Some(pinned);
+        }
+        let mut issued = self.issued.lock().unwrap();
+        *issued += 1;
+        Some(self.login_with_token(&format!("tok-rotated-{issued}")))
+    }
+
+    fn save(&self, _login: &T3Login) -> Result<(), String> {
+        Err("rotating test store is read-only".to_string())
+    }
+}
+
+#[test]
+fn unauthorized_rejects_the_login_the_refused_request_carried() {
+    let stub = StubHttpServer::start(1, |_, _| {
+        (401, "application/json", vec![], json!({"error": "unauthorized"}).to_string())
+    });
+    let dir = TempDir::new("rejected-fingerprint");
+    let cfg = Config::for_data_dir(dir.path.join("data"), "fake-colab");
+    let store = Arc::new(Store::open(&cfg.db_path()).unwrap());
+    let payload = json!({"event": "job_completed", "job_id": "j-fingerprint", "status": "completed"});
+    store
+        .enqueue_event_notification(TEST_THREAD_ID, EventKind::JobCompleted, None, Some("j-fingerprint"), &payload, 40.0, 40.0)
+        .unwrap();
+    let logins = Arc::new(RotatingLoginStore {
+        origin: stub.origin.clone(),
+        issued: Mutex::new(0),
+        pinned: Mutex::new(None),
+    });
+    let waker = Arc::new(T3McpWaker::with_clock(logins.clone(), Arc::new(|| 100.0)));
+    let engine = Engine::new(cfg, FakeColab::new(vec![]), store, logins.clone(), waker);
+
+    assert!(engine.deliver_due_notifications(50.0).unwrap().waiting_for_login);
+    let requests = stub.finish();
+    let refused_token = requests[0].headers["authorization"].strip_prefix("Bearer ").unwrap().to_string();
+    *logins.pinned.lock().unwrap() = Some(logins.login_with_token(&refused_token));
+
+    assert!(!engine.can_wake_thread(Some(TEST_THREAD_ID), 100.0));
+}
+
 #[test]
 fn rejected_login_is_not_retried_until_its_fingerprint_changes() {
     let h = harness(vec![]);
     let now = fornax::util::now_ts();
     enqueue_outbox_row(&h, EventKind::JobCompleted, None, Some("j-rejected"), now);
-    h.waker.set_default(Err(WakeError::Unauthorized));
+    h.waker.set_default(Err(unauthorized_for(&h)));
 
     assert!(h.engine.deliver_due_notifications(now).unwrap().waiting_for_login);
     assert_eq!(h.waker.calls().len(), 1);
