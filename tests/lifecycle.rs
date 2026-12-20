@@ -37,9 +37,10 @@ fn crash_with_notify_thread_and_valid_login_extends_grace_to_seven_minutes() {
     let delivered_job = h.engine.store.get_job(&job_id).unwrap().unwrap();
     assert_eq!(delivered_job.notified_event.as_deref(), Some("job_failed"));
     assert_eq!(delivered_job.notified_at, Some(crash_at));
+    let row_id = h.engine.store.list_notifications().unwrap()[0].id;
     let call = h.waker.calls()[0].clone();
     assert_eq!(call.thread, TEST_THREAD_ID);
-    assert!(call.message.starts_with("[fornax] job_failed: "));
+    assert!(call.message.starts_with(&format!("[fornax] #{row_id} job_failed: ")), "{}", call.message);
     assert!(call.message.contains("\nNext: "));
     let event = h.waker.find("job_failed").expect("job_failed notification");
     assert_eq!(event["job_id"], json!(job_id));
