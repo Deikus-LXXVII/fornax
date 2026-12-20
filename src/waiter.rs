@@ -1,6 +1,7 @@
 use crate::capabilities::{validate_runtime_request, validate_session_name};
 use crate::colab::{Colab, ReleaseOutcome};
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
+use crate::scrub::scrub_colab_output;
 use crate::store::{CapacityEvent, Store};
 use crate::util::{now_ts, random_unit, truncate_chars};
 use serde_json::{json, Value};
@@ -87,14 +88,18 @@ pub fn attempt_tier(
         eprintln!("fornax create timed out session={} tier={tier}; {timeout_note}", context.session);
     }
 
-    if outcome.ok || outcome.capacity_limited || outcome.timed_out {
-        let note = if outcome.ok {
+    if outcome.ok || outcome.capacity_limited || outcome.timed_out || outcome.refusal.is_some() {
+        let mut note = if outcome.ok {
             "allocated".to_string()
         } else if outcome.timed_out {
             timeout_note
         } else {
             truncate_chars(&outcome.output, 200)
         };
+        if let Some(refusal) = &outcome.refusal {
+            let body = truncate_chars(&scrub_colab_output(&refusal.body).replace('\n', " "), 1000);
+            note = format!("{note}; refusal={body}");
+        }
         context.store.record_capacity_event(
             &CapacityEvent {
                 accelerator: tier,
