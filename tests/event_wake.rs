@@ -995,3 +995,130 @@ fn enqueue_wait_rejects_mismatched_thread_launch_or_preflight_naming_existing_wa
         other => panic!("expected validation error when adding thread to threadless wait, got {other:?}"),
     }
 }
+
+#[test]
+fn settle_wait_commits_allocation_safety_net_and_outbox_before_launch() {
+    let h = harness(vec![]);
+    let launch = fornax::preflight::QueuedLaunch::parse_value(&json!({
+        "name": "atomic-job",
+        "command": "python atomic.py",
+    }))
+    .unwrap();
+    let queued = h
+        .engine
+        .enqueue_wait_with_launch(
+            "atomic-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some(TEST_THREAD_ID),
+            Some(&launch),
+            None,
+            100.0,
+        )
+        .unwrap();
+    let wait_id = queued["wait_id"].as_str().unwrap().to_string();
+    let observed = Arc::new(Mutex::new(None::<(String, Option<f64>, usize, i64, String)>));
+    let observed_slot = observed.clone();
+    let store_ref = h.engine.store.clone();
+    let wait_id_for_hook = wait_id.clone();
+    h.colab.with(|state| {
+        state.exec_hook = Some(Arc::new(move |session, _code| {
+            let wait_status = store_ref.get_wait(&wait_id_for_hook).unwrap().unwrap().status;
+            let deadline = store_ref.get_session(session).unwrap().and_then(|row| row.auto_stop_after_ts);
+            let rows = store_ref.list_notifications().unwrap();
+            let first = rows.first();
+            *observed_slot.lock().unwrap() = Some((
+                wait_status,
+                deadline,
+                rows.len(),
+                first.map_or(0, |row| row.id),
+                first.map_or_else(String::new, |row| row.message.clone()),
+            ));
+            None
+        }));
+    });
+
+    h.engine.process_queue_at(105.0).unwrap();
+    let (wait_status, deadline, row_count, initial_id, initial_message) = observed
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("exec hook ran");
+    assert_eq!(wait_status, "allocated");
+    assert_eq!(deadline, Some(105.0 + 420.0));
+    assert_eq!(row_count, 1);
+    assert!(initial_message.starts_with(&format!("[fornax] #{initial_id} gpu_allocated:")), "{initial_message}");
+    assert!(!initial_message.contains("\"job_id\""), "{initial_message}");
+
+    h.engine.deliver_due_notifications(105.0).unwrap();
+    let rows = h.engine.store.list_notifications().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, initial_id);
+    let call = h.waker.calls()[0].clone();
+    assert!(call.message.starts_with(&format!("[fornax] #{initial_id} gpu_allocated:")), "{}", call.message);
+    assert!(call.payload()["job_id"].as_str().is_some());
+    assert!(call.payload().get("auto_stop_in_sec").is_none());
+}
+
+#[test]
+fn settle_wait_rolls_back_atomically_and_adds_followup_when_initial_row_already_delivered() {
+    let h = harness(vec![]);
+    let queued = h
+        .engine
+        .enqueue_wait_with_launch("tx-vm", &["A100".to_string()], false, 600, 10, Some(TEST_THREAD_ID), None, None, 100.0)
+        .unwrap();
+    let wait_id = queued["wait_id"].as_str().unwrap().to_string();
+    h.engine
+        .store
+        .execute_raw(
+            "create trigger fail_outbox before insert on agent_notifications begin select raise(abort, 'outbox boom'); end;",
+        )
+        .unwrap();
+    assert!(h.engine.process_queue_at(105.0).is_err());
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "queued");
+    assert!(h.engine.store.get_session("tx-vm").unwrap().and_then(|row| row.auto_stop_after_ts).is_none());
+    h.engine.store.execute_raw("drop trigger fail_outbox;").unwrap();
+
+    let h2 = harness(vec![]);
+    let launch = fornax::preflight::QueuedLaunch::parse_value(&json!({
+        "name": "race-job",
+        "command": "python race.py",
+    }))
+    .unwrap();
+    let queued2 = h2
+        .engine
+        .enqueue_wait_with_launch(
+            "race-vm",
+            &["A100".to_string()],
+            false,
+            600,
+            10,
+            Some(TEST_THREAD_ID),
+            Some(&launch),
+            None,
+            100.0,
+        )
+        .unwrap();
+    let wait_id2 = queued2["wait_id"].as_str().unwrap().to_string();
+    let store2 = h2.engine.store.clone();
+    h2.colab.with(|state| {
+        state.exec_hook = Some(Arc::new(move |_session, _code| {
+            let first = store2.list_notifications().unwrap().into_iter().next().expect("initial row exists");
+            store2.mark_notification_delivered(first.id, Delivery::Steered, 105.0).unwrap();
+            None
+        }));
+    });
+    h2.engine.process_queue_at(105.0).unwrap();
+    let rows = h2.engine.store.list_notifications().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].delivered_at.is_some());
+    assert!(rows[0].message.starts_with(&format!("[fornax] #{} gpu_allocated:", rows[0].id)));
+    assert!(rows[1].delivered_at.is_none());
+    assert_eq!(rows[1].wait_id.as_deref(), Some(wait_id2.as_str()));
+    assert!(rows[1].message.starts_with(&format!("[fornax] #{} gpu_allocated:", rows[1].id)));
+    h2.engine.deliver_due_notifications(105.0).unwrap();
+    let delivered = h2.waker.find("gpu_allocated").unwrap();
+    assert!(delivered["job_id"].as_str().is_some());
+}
