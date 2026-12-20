@@ -1,5 +1,14 @@
 ## Unreleased
 
+### T3 wake-up and queued launches
+
+- Replaced webhooks with T3 MCP wake-up notifications (`t3_thread_send(mode:"auto")`) delivered from the new `agent_notifications` SQLite outbox by a single daemon sender thread. Events are rendered through the `EventKind` registry (12 events, including `job_session_lost` and `delivery_failed`) with `[fornax] <event>: <summary>`, `Next: <action>`, and compact JSON. Retries run at 30 s, 2 min, and 10 min before giving up and keeping `last_error`; missing or expired login keeps rows pending.
+- Added `fornax t3-login [--origin URL]` (OAuth 2.0 PKCE `S256` loopback flow saving one JSON item in macOS Keychain under service `fornax-t3-mcp`), `fornax t3-status`, and `fornax t3-ping <thread>`.
+- `fornax-mcp` reads `T3CODE_THREAD_ID` once and forwards it over `/mcp/call` to the daemon. `gpu_wait_queue` and `jobs` store nullable `notify_thread`. Jobs with a `notify_thread` and a valid T3 login receive the 7-minute post-job grace window; otherwise grace stays 2 minutes.
+- `fornax_overview` now reports `t3_login` (`missing`, `expired`, or days left) and emits an attention item starting 3 days before expiry (and when missing or expired) asking to run `fornax t3-login`.
+- `fornax_wait_gpu` accepts optional `launch` (`fornax_launch_job` arguments without `session` and `preflight`) when `async_wait=true`. Validation runs before issuing `confirm_token`, and `launch` is bound into `request_hash`. On allocation (new or reused session), the daemon installs the relay helper and token for an already-staged `artifacts.relay_job_id` without pulling Drive again (preserving `shared_prefixes`), launches the job with the wait's `preflight` and `notify_thread`, and includes `job_id` or `launch_error` in `gpu_allocated`. Failed queued launches leave the 7-minute safety net armed on new sessions.
+- Removed `WebhookNotifier`, `NullNotifier`, `Notifier`, `resolve_webhook_url`, `WEBHOOK_KEYCHAIN_SERVICE`, `FORNAX_WEBHOOK_URL`, and `webhook_notified_*` job columns/methods (`mark_job_webhook` renamed to `mark_job_notified` writing `notified_event` and `notified_at`).
+
 ### Fixes
 
 - `colab new` now gets 300 seconds instead of 120. A slow L4 or G4 allocation could outlive the old limit: Fornax killed the CLI before it saved the session name, which left an unnamed (`?`) assignment that billed CU and blocked other waits until Colab's idle reaper removed it.
