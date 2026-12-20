@@ -106,6 +106,20 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn keychain_secret(service: &str) -> Option<String> {
+    let output = run_process(
+        "security",
+        &["find-generic-password".to_string(), "-s".to_string(), service.to_string(), "-w".to_string()],
+        None,
+        Duration::from_secs(5),
+    );
+    if output.code != Some(0) {
+        return None;
+    }
+    let secret = output.stdout.trim().to_string();
+    (!secret.is_empty()).then_some(secret)
+}
+
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
