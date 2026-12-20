@@ -81,7 +81,7 @@ fn build_tools() -> Vec<Value> {
         }),
         json!({
             "name": "fornax_overview",
-            "description": "Compact snapshot: t3_login state (missing, expired, or days left), compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits, and an attention list for failed deliveries, relay copies expiring within 24 hours, or T3 login expiring within 3 days. verbose=true returns the full dump.",
+            "description": "Compact snapshot: t3_login state (missing, expired, rejected, or days left), compute-unit balance, VMs, running jobs with alerts and efficiency hints, queued GPU waits, and an attention list for failed deliveries, relay copies expiring within 24 hours, or T3 login expiring within 3 days. verbose=true returns the full dump.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

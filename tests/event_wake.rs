@@ -1122,3 +1122,67 @@ fn settle_wait_rolls_back_atomically_and_adds_followup_when_initial_row_already_
     let delivered = h2.waker.find("gpu_allocated").unwrap();
     assert!(delivered["job_id"].as_str().is_some());
 }
+
+#[test]
+fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() {
+    let h = harness(vec![live("s-401", "A100")]);
+    let now = fornax::util::now_ts();
+    h.engine
+        .store
+        .enqueue_notification(
+            NewNotification {
+                thread: TEST_THREAD_ID,
+                kind: "job_completed",
+                wait_id: None,
+                job_id: Some("j1"),
+                message: "first",
+            },
+            now,
+        )
+        .unwrap();
+    h.engine
+        .store
+        .enqueue_notification(
+            NewNotification {
+                thread: TEST_THREAD_ID,
+                kind: "job_failed",
+                wait_id: None,
+                job_id: Some("j2"),
+                message: "second",
+            },
+            now,
+        )
+        .unwrap();
+    h.waker.set_default(Err(WakeError::Unauthorized));
+
+    let outcome = h.engine.deliver_due_notifications(now).unwrap();
+    assert!(outcome.waiting_for_login);
+    assert_eq!(outcome.failed, 0);
+    assert_eq!(outcome.delivered, 0);
+    assert_eq!(h.waker.calls().len(), 1);
+
+    let rows = h.engine.store.list_notifications().unwrap();
+    assert_eq!(rows[0].attempts, 0);
+    assert!(rows[0].delivered_at.is_none());
+    assert!(rows[0].next_attempt_at.is_some());
+    assert!(rows[0].last_error.as_deref().unwrap().contains("unauthorized"));
+    assert_eq!(rows[1].attempts, 0);
+
+    assert!(!h.engine.can_wake_thread(Some(TEST_THREAD_ID), now));
+    let overview = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert_eq!(overview["t3_login"], "rejected");
+    let attention = overview["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["why"] == "t3_login_rejected")
+        .expect("t3_login_rejected attention entry");
+    assert!(attention["action"].as_str().unwrap().contains("fornax t3-login"));
+
+    h.t3_login.set(Some(valid_test_login(now, 30.0)));
+    assert!(h.engine.can_wake_thread(Some(TEST_THREAD_ID), now));
+    let recovered_overview = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
+    assert!(recovered_overview["t3_login"].as_f64().unwrap() > 3.0);
+    h.waker.set_default(Ok(Delivery::Steered));
+    assert_eq!(h.engine.deliver_due_notifications(now + 15.0).unwrap().delivered, 2);
+}

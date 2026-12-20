@@ -106,6 +106,18 @@ impl T3Login {
     pub fn mcp_url(&self) -> String {
         format!("{}/mcp", self.origin.trim_end_matches('/'))
     }
+
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.origin.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.client_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.access_token.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.expires_at.to_bits().to_le_bytes());
+        hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 }
 
 fn has_control_chars(text: &str) -> bool {
@@ -116,6 +128,7 @@ fn has_control_chars(text: &str) -> bool {
 pub enum T3LoginState {
     Missing,
     Expired { expired_at: f64 },
+    Rejected,
     Valid { expires_at: f64, days_left: f64 },
 }
 
@@ -139,6 +152,7 @@ impl T3LoginState {
         match self {
             T3LoginState::Missing => json!("missing"),
             T3LoginState::Expired { .. } => json!("expired"),
+            T3LoginState::Rejected => json!("rejected"),
             T3LoginState::Valid { days_left, .. } => json!(days_left),
         }
     }
@@ -151,6 +165,10 @@ impl T3LoginState {
             })),
             T3LoginState::Expired { .. } => Some(json!({
                 "why": "t3_login_expired",
+                "action": "run fornax t3-login",
+            })),
+            T3LoginState::Rejected => Some(json!({
+                "why": "t3_login_rejected",
                 "action": "run fornax t3-login",
             })),
             T3LoginState::Valid { expires_at: _, days_left } if *days_left <= 3.0 => Some(json!({
@@ -170,6 +188,7 @@ impl T3LoginState {
                 "days_left": 0.0,
                 "expires_at": iso_utc(*expired_at),
             }),
+            T3LoginState::Rejected => json!({"state": "rejected", "days_left": null}),
             T3LoginState::Valid { expires_at, days_left } => json!({
                 "state": "valid",
                 "days_left": days_left,
@@ -1002,6 +1021,13 @@ mod tests {
         let state = T3LoginState::from_login(Some(&healthy), 1000.0);
         assert_eq!(state.overview_value(), json!(3.1));
         assert!(state.attention_entry().is_none());
+
+        let rejected = T3LoginState::Rejected;
+        assert!(!rejected.is_valid());
+        assert_eq!(rejected.overview_value(), json!("rejected"));
+        assert_eq!(rejected.attention_entry().unwrap()["why"], "t3_login_rejected");
+        assert!(rejected.attention_entry().unwrap()["action"].as_str().unwrap().contains("fornax t3-login"));
+        assert_eq!(rejected.status_json()["state"], json!("rejected"));
     }
 
     #[test]
