@@ -399,6 +399,7 @@ impl T3LoginStore for KeychainT3LoginStore {
         let mut state = self.cache_state();
         state.mutations = state.mutations.wrapping_add(1);
         state.entry = None;
+        state.last_refresh = None;
     }
 }
 
@@ -1383,6 +1384,59 @@ mod tests {
         let finds_before_cached_load = find_calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(store.load(), Some(fresh));
         assert_eq!(find_calls.load(std::sync::atomic::Ordering::SeqCst), finds_before_cached_load);
+    }
+
+    fn keychain_store_with_missing_item(service: &str) -> Arc<KeychainT3LoginStore> {
+        Arc::new(KeychainT3LoginStore::with_runner(
+            service,
+            Arc::new(|args, _stdin, _timeout| {
+                if args.first().map(String::as_str) == Some("-i") {
+                    crate::util::RunOutput { code: Some(0), ..Default::default() }
+                } else {
+                    crate::util::RunOutput { code: Some(44), ..Default::default() }
+                }
+            }),
+        ))
+    }
+
+    fn start_waiter_on_unfinished_refresh(store: &Arc<KeychainT3LoginStore>) -> thread::JoinHandle<Option<T3Login>> {
+        store.cache_state().refreshing = true;
+        let waiter_store = store.clone();
+        let waiter = thread::spawn(move || waiter_store.load());
+        wait_for_refresh_waiters(store, 1);
+        waiter
+    }
+
+    fn record_refresh_result_keeping_waiters_asleep(store: &KeychainT3LoginStore, login: &T3Login) {
+        let mut state = store.cache_state();
+        state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
+        state.last_refresh = Some(login.clone());
+    }
+
+    fn wake_refresh_waiters(store: &KeychainT3LoginStore) {
+        let mut state = store.cache_state();
+        state.completed_refreshes = state.completed_refreshes.wrapping_add(1);
+        state.refreshing = false;
+        drop(state);
+        store.refreshed.notify_all();
+    }
+
+    #[test]
+    fn keychain_waiter_never_returns_a_login_invalidated_after_the_refresh() {
+        let rejected = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-rejected".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let store = keychain_store_with_missing_item("test-fornax-invalidate-after-refresh");
+        let waiter = start_waiter_on_unfinished_refresh(&store);
+
+        record_refresh_result_keeping_waiters_asleep(&store, &rejected);
+        store.invalidate();
+        wake_refresh_waiters(&store);
+
+        assert_eq!(waiter.join().unwrap(), None);
     }
 
     #[test]
