@@ -24,6 +24,7 @@ const KEYCHAIN_HIT_TTL: Duration = Duration::from_secs(60);
 const KEYCHAIN_MISS_TTL: Duration = Duration::from_secs(5);
 const KEYCHAIN_SECURITY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYCHAIN_REFRESH_WAIT: Duration = Duration::from_secs(10);
+const KEYCHAIN_REFRESH_READS: u32 = 3;
 const MAX_THREAD_ID_LEN: usize = 200;
 const KEYCHAIN_ACCOUNT: &str = "fornax";
 
@@ -344,8 +345,10 @@ impl T3LoginStore for KeychainT3LoginStore {
         let mut mutations = state.mutations;
         drop(state);
         let mut refresh_guard = RefreshGuard { store: self, finished: false };
+        let mut reads = 0;
         let (mut state, resolved) = loop {
             let read = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
+            reads += 1;
             let mut state = self.cache_state();
             if state.mutations == mutations {
                 state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: read.clone() });
@@ -353,6 +356,9 @@ impl T3LoginStore for KeychainT3LoginStore {
             }
             if let Some(saved) = state.entry.as_ref().map(|cached| cached.login.clone()) {
                 break (state, saved);
+            }
+            if reads >= KEYCHAIN_REFRESH_READS {
+                break (state, read);
             }
             mutations = state.mutations;
         };
@@ -1376,6 +1382,39 @@ mod tests {
         let finds_before_cached_load = find_calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(store.load(), Some(fresh));
         assert_eq!(find_calls.load(std::sync::atomic::Ordering::SeqCst), finds_before_cached_load);
+    }
+
+    #[test]
+    fn keychain_refresh_overlapped_by_every_read_stops_after_bounded_rereads() {
+        let login = T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-current".to_string(),
+            expires_at: 2_000_000_000.0,
+        };
+        let encoded = login.to_json().to_string();
+        let find_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let store_slot: Arc<Mutex<Option<std::sync::Weak<KeychainT3LoginStore>>>> = Arc::new(Mutex::new(None));
+        let runner_calls = find_calls.clone();
+        let runner_slot = store_slot.clone();
+        let store = Arc::new(KeychainT3LoginStore::with_runner(
+            "test-fornax-endless-invalidate",
+            Arc::new(move |_args, _stdin, _timeout| {
+                let calls = runner_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if calls <= 10 {
+                    if let Some(store) = runner_slot.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
+                        store.invalidate();
+                    }
+                }
+                crate::util::RunOutput { code: Some(0), stdout: encoded.clone(), ..Default::default() }
+            }),
+        ));
+        *store_slot.lock().unwrap() = Some(Arc::downgrade(&store));
+
+        assert_eq!(store.load(), Some(login));
+        assert_eq!(find_calls.load(std::sync::atomic::Ordering::SeqCst), KEYCHAIN_REFRESH_READS);
+        assert!(store.cache_state().entry.is_none());
+        assert!(!store.cache_state().refreshing);
     }
 
     fn keychain_store_holding(service: &str, item: Option<&T3Login>) -> Arc<KeychainT3LoginStore> {
