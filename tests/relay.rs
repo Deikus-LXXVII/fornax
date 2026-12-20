@@ -828,3 +828,57 @@ fn python_helper_reads_the_vm_config_file_and_refuses_plain_http_to_public_hosts
     assert!(String::from_utf8_lossy(&refused.stdout).contains("plain http"));
     relay.stop();
 }
+
+#[test]
+fn preserve_shared_keeps_prefixes_without_rclone_and_rotates_token() {
+    let mut rclone_log_path = PathBuf::new();
+    let relay = start_relay(|config| {
+        let base_dir = config.data_dir.parent().unwrap().to_path_buf();
+        let original_rclone = PathBuf::from(&config.rclone_bin);
+        let log_path = base_dir.join("rclone.log");
+        let wrapper = base_dir.join("rclone-logged");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\necho \"$@\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+                log_path.display(),
+                original_rclone.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        config.rclone_bin = wrapper.to_string_lossy().into_owned();
+        rclone_log_path = log_path;
+    });
+    relay.put_drive_file("job-data/train.csv", b"a,b\n1,2\n");
+    relay.put_drive_file("models/base/config.json", b"{\"layers\": 4}");
+
+    let first = relay.stage(
+        "j-ps",
+        json!({"drive_sources": ["job-data"], "shared_drive_sources": ["models/base"]}),
+    );
+    let first_token = first["token"].as_str().unwrap().to_string();
+    assert_eq!(first["shared_prefixes"], json!(["models/base"]));
+    assert_eq!(first["manifest"]["shared"][0]["path"], "models/base/config.json");
+    let logged_after_first = std::fs::read_to_string(&rclone_log_path).unwrap();
+    let first_call_count = logged_after_first.lines().count();
+    let first_copy_count = logged_after_first.lines().filter(|line| line.starts_with("copy ")).count();
+    assert_eq!(first_copy_count, 2);
+
+    let second = relay.stage("j-ps", json!({"preserve_shared": true}));
+    let second_token = second["token"].as_str().unwrap().to_string();
+    assert_ne!(second_token, first_token);
+    assert_eq!(second["shared_prefixes"], json!(["models/base"]));
+    assert_eq!(second["manifest"]["shared"][0]["path"], "models/base/config.json");
+    let logged_after_second = std::fs::read_to_string(&rclone_log_path).unwrap();
+    assert_eq!(logged_after_second.lines().count(), first_call_count, "{logged_after_second}");
+
+    let old_reply = http(relay.worker, "GET", "/v1/jobs/j-ps/manifest", &bearer(&first_token), &[]);
+    assert_eq!(old_reply.status, 401, "{}", old_reply.text());
+
+    let new_reply = http(relay.worker, "GET", "/v1/jobs/j-ps/manifest", &bearer(&second_token), &[]);
+    assert_eq!(new_reply.status, 200, "{}", new_reply.text());
+    let manifest = new_reply.json();
+    assert_eq!(manifest["shared"][0]["path"], "models/base/config.json");
+    relay.stop();
+}
