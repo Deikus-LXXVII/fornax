@@ -281,6 +281,36 @@ fn unix_health_exposes_poller_and_mcp_routes() {
 }
 
 #[test]
+fn database_adds_expiry_and_supersede_columns_to_an_existing_outbox() {
+    let dir = TempDir::new("migrate-outbox");
+    let db_path = dir.path.join("data").join("state.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table agent_notifications(id integer primary key autoincrement, created_at real not null, thread text not null,
+                kind text not null, wait_id text, job_id text, message text not null, attempts integer not null default 0,
+                next_attempt_at real, delivered_at real, delivery text, last_error text);
+             insert into agent_notifications(created_at, thread, kind, job_id, message, next_attempt_at)
+                values(10.0, 't-old', 'job_failed', 'job-old', '[fornax] #1 job_failed: legacy', 10.0);",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let store = Store::open(&db_path).unwrap();
+        let columns = store.table_columns("agent_notifications").unwrap();
+        for column in ["expired_at", "superseded_by"] {
+            assert!(columns.contains(&column.to_string()), "missing agent_notifications.{column}");
+        }
+        let rows = store.list_notifications().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "[fornax] #1 job_failed: legacy");
+        assert!(rows[0].expired_at.is_none());
+        assert_eq!(rows[0].next_attempt_at, Some(10.0));
+    }
+}
+
+#[test]
 fn database_migrates_old_schema_idempotently_with_private_permissions() {
     let dir = TempDir::new("migrate");
     let db_path = dir.path.join("data").join("state.sqlite");

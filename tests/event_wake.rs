@@ -1562,6 +1562,7 @@ fn superseded_row_whose_send_fails_is_never_sent_again() {
         assert!(rows[0].delivered_at.is_none(), "{failure:?}");
         assert!(rows[0].next_attempt_at.is_none(), "{failure:?}");
         assert!(rows[0].expired_at.is_some(), "{failure:?}");
+        assert!(rows[0].last_error.as_deref().unwrap_or_default().starts_with("superseded: "), "{failure:?} {:?}", rows[0].last_error);
         assert!(rows[1].delivered_at.is_some(), "{failure:?}");
     }
 }
