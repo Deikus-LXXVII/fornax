@@ -1553,3 +1553,30 @@ fn wait_notification_updated_while_it_is_sent_gets_a_followup_row() {
     assert!(calls[0].payload().get("job_id").is_none());
     assert_eq!(calls[1].payload()["job_id"], "j-race");
 }
+
+#[test]
+fn rejected_login_is_not_retried_until_its_fingerprint_changes() {
+    let h = harness(vec![]);
+    let now = fornax::util::now_ts();
+    let payload = json!({"event": "job_completed", "job_id": "j-rejected", "status": "completed"});
+    h.engine
+        .store
+        .enqueue_event_notification(TEST_THREAD_ID, fornax::events::EventKind::JobCompleted, None, Some("j-rejected"), &payload, now, now)
+        .unwrap();
+    h.waker.set_default(Err(WakeError::Unauthorized));
+
+    assert!(h.engine.deliver_due_notifications(now).unwrap().waiting_for_login);
+    assert_eq!(h.waker.calls().len(), 1);
+
+    let retried = h.engine.deliver_due_notifications(now + 15.0).unwrap();
+    assert!(retried.waiting_for_login);
+    assert_eq!(retried.delivered, 0);
+    assert_eq!(h.waker.calls().len(), 1, "the rejected token is not posted again");
+
+    h.waker.set_default(Ok(Delivery::Steered));
+    h.t3_login.set(Some(valid_test_login(now, 30.0)));
+    let recovered = h.engine.deliver_due_notifications(now + 30.0).unwrap();
+    assert!(!recovered.waiting_for_login);
+    assert_eq!(recovered.delivered, 1);
+    assert_eq!(h.waker.calls().len(), 2);
+}
