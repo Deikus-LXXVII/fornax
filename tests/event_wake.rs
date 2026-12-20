@@ -1186,3 +1186,78 @@ fn unauthorized_keeps_rows_pending_marks_login_rejected_and_disables_can_wake() 
     h.waker.set_default(Ok(Delivery::Steered));
     assert_eq!(h.engine.deliver_due_notifications(now + 15.0).unwrap().delivered, 2);
 }
+
+#[test]
+fn outbox_expires_undelivered_after_24h_and_prunes_delivered_after_7d() {
+    let h = harness(vec![]);
+    let base = 1_000_000.0;
+    let stale_undelivered = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("old"), message: "stale" },
+            base,
+        )
+        .unwrap();
+    let boundary_undelivered = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("edge"), message: "edge" },
+            base + 1.0,
+        )
+        .unwrap();
+    let fresh_undelivered = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("fresh"), message: "fresh" },
+            base + 100.0,
+        )
+        .unwrap();
+    let old_delivered = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("d-old"), message: "d-old" },
+            base,
+        )
+        .unwrap();
+    h.engine.store.mark_notification_delivered(old_delivered.id, Delivery::Steered, base).unwrap();
+
+    let recent_delivered = h
+        .engine
+        .store
+        .enqueue_notification(
+            NewNotification { thread: TEST_THREAD_ID, kind: "job_completed", wait_id: None, job_id: Some("d-new"), message: "d-new" },
+            base + 86_400.0,
+        )
+        .unwrap();
+    h.engine
+        .store
+        .mark_notification_delivered(recent_delivered.id, Delivery::Queued, base + 86_400.0)
+        .unwrap();
+
+    let check_at = base + 86_401.0;
+    let outcome = h.engine.deliver_due_notifications(check_at).unwrap();
+    assert_eq!(outcome.delivered, 2);
+    let sent: Vec<String> = h.waker.calls().into_iter().map(|call| call.message).collect();
+    assert_eq!(sent, vec!["edge", "fresh"]);
+
+    let rows = h.engine.store.list_notifications().unwrap();
+    let stale_row = rows.iter().find(|row| row.id == stale_undelivered.id).unwrap();
+    assert!(stale_row.delivered_at.is_none());
+    assert!(stale_row.next_attempt_at.is_none());
+    assert!(stale_row.last_error.as_deref().unwrap_or("").contains("expired"));
+    assert!(rows.iter().any(|row| row.id == boundary_undelivered.id && row.delivered_at.is_some()));
+    assert!(rows.iter().any(|row| row.id == fresh_undelivered.id && row.delivered_at.is_some()));
+
+    h.engine.deliver_due_notifications(base + 7.0 * 86_400.0).unwrap();
+    assert!(h.engine.store.list_notifications().unwrap().iter().any(|row| row.id == old_delivered.id));
+
+    h.engine.deliver_due_notifications(base + 7.0 * 86_400.0 + 1.0).unwrap();
+    let after_prune = h.engine.store.list_notifications().unwrap();
+    assert!(!after_prune.iter().any(|row| row.id == old_delivered.id));
+    assert!(after_prune.iter().any(|row| row.id == recent_delivered.id));
+    assert!(after_prune.iter().any(|row| row.id == stale_undelivered.id));
+}

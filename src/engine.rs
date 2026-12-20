@@ -613,6 +613,7 @@ impl Engine {
 
     pub fn deliver_due_notifications(&self, now: f64) -> ToolResult<DeliveryBatchOutcome> {
         let _guard = self.notification_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.store.maintain_notifications(now)?;
         let mut outcome = DeliveryBatchOutcome::default();
         for row in self.store.due_notifications(now)? {
             let thread = match NotifyThread::parse(&row.thread) {

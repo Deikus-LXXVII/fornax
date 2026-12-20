@@ -132,11 +132,16 @@ create table if not exists agent_notifications(
     attempts int not null default 0,
     next_attempt_at real,
     delivered_at real,
+    expired_at real,
     delivery text,
     last_error text
 );
 create index if not exists idx_agent_notifications_due on agent_notifications(delivered_at, next_attempt_at, id);
 ";
+
+const NOTIFICATION_MIGRATIONS: [(&str, &str); 1] = [
+    ("expired_at", "real"),
+];
 
 const WAIT_MIGRATIONS: [(&str, &str); 3] = [
     ("notify_thread", "text"),
@@ -514,6 +519,8 @@ impl WaitRow {
 
 pub const NOTIFICATION_MAX_RETRIES: i64 = 3;
 pub const NOTIFICATION_RETRY_BACKOFF_SEC: [f64; 3] = [30.0, 120.0, 600.0];
+pub const NOTIFICATION_EXPIRY_SEC: f64 = 24.0 * 3600.0;
+pub const NOTIFICATION_RETENTION_SEC: f64 = 7.0 * 86_400.0;
 
 #[derive(Debug, Clone)]
 pub struct NotificationRow {
@@ -527,6 +534,7 @@ pub struct NotificationRow {
     pub attempts: i64,
     pub next_attempt_at: Option<f64>,
     pub delivered_at: Option<f64>,
+    pub expired_at: Option<f64>,
     pub delivery: Option<String>,
     pub last_error: Option<String>,
 }
@@ -544,6 +552,7 @@ impl NotificationRow {
             attempts: row.get("attempts")?,
             next_attempt_at: row.get("next_attempt_at")?,
             delivered_at: row.get("delivered_at")?,
+            expired_at: row.get("expired_at")?,
             delivery: row.get("delivery")?,
             last_error: row.get("last_error")?,
         })
@@ -768,6 +777,9 @@ impl Store {
         }
         for (column, declaration) in WAIT_MIGRATIONS {
             ensure_column(&conn, "gpu_wait_queue", column, declaration)?;
+        }
+        for (column, declaration) in NOTIFICATION_MIGRATIONS {
+            ensure_column(&conn, "agent_notifications", column, declaration)?;
         }
         ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
         conn.execute_batch(crate::delivery_store::DELIVERY_SCHEMA)?;
@@ -1634,7 +1646,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let message = crate::events::render_event(notification_id, kind, payload);
         let updated = tx.execute(
-            "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null",
+            "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
             params![message, now, notification_id],
         )?;
         let row = if updated == 1 {
@@ -1727,11 +1739,30 @@ impl Store {
         Ok(row)
     }
 
+    pub fn maintain_notifications(&self, now: f64) -> DbResult<(usize, usize)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let expired = tx.execute(
+            "update agent_notifications
+             set next_attempt_at = null,
+                 expired_at = ?1,
+                 last_error = case when last_error is null or last_error = '' then 'expired' else 'expired: ' || last_error end
+             where delivered_at is null and expired_at is null and created_at < ?2",
+            params![now, now - NOTIFICATION_EXPIRY_SEC],
+        )?;
+        let pruned = tx.execute(
+            "delete from agent_notifications where delivered_at is not null and delivered_at < ?1",
+            [now - NOTIFICATION_RETENTION_SEC],
+        )?;
+        tx.commit()?;
+        Ok((expired, pruned))
+    }
+
     pub fn due_notifications(&self, now: f64) -> DbResult<Vec<NotificationRow>> {
         let conn = self.conn();
         let mut statement = conn.prepare(
             "select * from agent_notifications
-             where delivered_at is null and next_attempt_at is not null and next_attempt_at <= ?
+             where delivered_at is null and expired_at is null and next_attempt_at is not null and next_attempt_at <= ?
              order by created_at, id",
         )?;
         let rows = statement
@@ -1752,7 +1783,7 @@ impl Store {
     pub fn next_notification_at(&self) -> DbResult<Option<f64>> {
         self.conn()
             .query_row(
-                "select min(next_attempt_at) from agent_notifications where delivered_at is null and next_attempt_at is not null",
+                "select min(next_attempt_at) from agent_notifications where delivered_at is null and expired_at is null and next_attempt_at is not null",
                 [],
                 |row| row.get::<_, Option<f64>>(0),
             )
@@ -1778,7 +1809,7 @@ impl Store {
         let conn = self.conn();
         let previous: Option<i64> = conn
             .query_row(
-                "select attempts from agent_notifications where id=? and delivered_at is null",
+                "select attempts from agent_notifications where id=? and delivered_at is null and expired_at is null",
                 [id],
                 |row| row.get(0),
             )
