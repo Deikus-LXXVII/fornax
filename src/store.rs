@@ -699,6 +699,7 @@ fn opt_json_text(value: &Option<Value>) -> Option<String> {
     value.as_ref().map(Value::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_event_notification(
     conn: &Connection,
     thread: &str,
