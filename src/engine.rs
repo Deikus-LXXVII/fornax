@@ -179,6 +179,7 @@ pub struct Engine {
     pub(crate) delivery_elapsed_source: crate::delivery::ElapsedSource,
     artifact_launch_lock: Mutex<()>,
     notification_lock: Mutex<()>,
+    rejected_login_digest: Mutex<Option<String>>,
     journal_write_failures: AtomicU64,
 }
 
@@ -291,13 +292,36 @@ impl Engine {
             delivery_elapsed_source: crate::delivery::real_elapsed_source(),
             artifact_launch_lock: Mutex::new(()),
             notification_lock: Mutex::new(()),
+            rejected_login_digest: Mutex::new(None),
             journal_write_failures: AtomicU64::new(0),
         }
     }
 
     pub fn t3_login_state(&self, now: f64) -> T3LoginState {
         let login = self.t3_login_store.load();
-        T3LoginState::from_login(login.as_ref(), now)
+        match T3LoginState::from_login(login.as_ref(), now) {
+            T3LoginState::Valid { .. } if login.as_ref().is_some_and(|item| self.is_login_rejected(item)) => {
+                T3LoginState::Rejected
+            }
+            other => other,
+        }
+    }
+
+    fn is_login_rejected(&self, login: &crate::wake::T3Login) -> bool {
+        let mut slot = self.rejected_login_digest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(rejected) = slot.as_deref() else {
+            return false;
+        };
+        if rejected == login.fingerprint() {
+            return true;
+        }
+        *slot = None;
+        false
+    }
+
+    fn set_login_rejected(&self, fingerprint: Option<String>) {
+        let mut slot = self.rejected_login_digest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = fingerprint;
     }
 
     pub fn can_wake_thread(&self, thread: Option<&str>, now: f64) -> bool {
@@ -599,15 +623,20 @@ impl Engine {
                     continue;
                 }
             };
+            let attempted_fingerprint = self.t3_login_store.load().map(|login| login.fingerprint());
             match self.thread_waker.wake(&thread, &row.message) {
                 Ok(delivery) => {
+                    self.set_login_rejected(None);
                     self.store.mark_notification_delivered(row.id, delivery, now)?;
                     if let Some(job_id) = &row.job_id {
                         self.store.mark_job_notified(job_id, &row.kind, now)?;
                     }
                     outcome.delivered += 1;
                 }
-                Err(error @ (WakeError::LoginMissing | WakeError::LoginExpired)) => {
+                Err(error @ (WakeError::LoginMissing | WakeError::LoginExpired | WakeError::Unauthorized)) => {
+                    if error == WakeError::Unauthorized {
+                        self.set_login_rejected(attempted_fingerprint);
+                    }
                     self.store.record_notification_waiting_for_login(row.id, &error.summary())?;
                     outcome.waiting_for_login = true;
                     break;
