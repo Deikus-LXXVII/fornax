@@ -9,14 +9,14 @@ use crate::efficiency::{
     NOTIFIED_LOW_VRAM, WARMUP_SEC,
 };
 use crate::errors::{ToolError, ToolResult};
-use crate::events::{render_event, EventKind};
+use crate::events::EventKind;
 use crate::experiment_card::{finished_card, launch_context, merge_card_into_record, ExperimentMeta};
 use crate::experiments::append_experiment;
 use crate::preflight::{validate_preflight, QueuedLaunch};
 use crate::relay_client::install_staged_relay_on_session;
 use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
 use crate::scrub::scrub_colab_output;
-use crate::store::{Activity, Job, NewJob, NewNotification, Store, Transition, WaitRow};
+use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
 use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
 use crate::util::{iso_utc, now_ts, random_hex, stable_hash, truncate_chars};
 use crate::waiter::{
@@ -570,17 +570,8 @@ impl Engine {
             return Ok(false);
         };
         let payload = self.job_payload(job, kind.name(), auto_stop_in, extra);
-        let message = render_event(kind, &payload);
-        self.store.enqueue_notification(
-            NewNotification {
-                thread,
-                kind: kind.name(),
-                wait_id: None,
-                job_id: Some(&job.job_id),
-                message: &message,
-            },
-            now,
-        )?;
+        self.store
+            .enqueue_event_notification(thread, kind, None, Some(&job.job_id), &payload, now, now)?;
         self.notification_waker.wake();
         Ok(true)
     }
@@ -589,17 +580,8 @@ impl Engine {
         let Some(thread) = wait.notify_thread.as_deref() else {
             return Ok(false);
         };
-        let message = render_event(kind, payload);
-        self.store.enqueue_notification(
-            NewNotification {
-                thread,
-                kind: kind.name(),
-                wait_id: Some(&wait.wait_id),
-                job_id: None,
-                message: &message,
-            },
-            now,
-        )?;
+        self.store
+            .enqueue_event_notification(thread, kind, Some(&wait.wait_id), None, payload, now, now)?;
         self.notification_waker.wake();
         Ok(true)
     }

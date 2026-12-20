@@ -149,7 +149,7 @@ fn render_template(template: &str, payload: &Value) -> String {
     rendered
 }
 
-pub fn render_event(kind: EventKind, payload: &Value) -> String {
+pub fn render_event(id: i64, kind: EventKind, payload: &Value) -> String {
     let spec = kind.spec();
     let mut object = match payload {
         Value::Object(map) => map.clone(),
@@ -159,7 +159,7 @@ pub fn render_event(kind: EventKind, payload: &Value) -> String {
     let compact = Value::Object(object);
     let summary = scrub_secrets(&render_template(spec.summary_template, &compact));
     let json_line = scrub_secrets(&compact.to_string());
-    format!("[fornax] {}: {summary}\nNext: {}\n{json_line}", spec.name, spec.next_action)
+    format!("[fornax] #{id} {}: {summary}\nNext: {}\n{json_line}", spec.name, spec.next_action)
 }
 
 #[cfg(test)]
@@ -183,6 +183,7 @@ mod tests {
     #[test]
     fn renderer_outputs_header_next_and_compact_json_and_scrubs_secrets() {
         let message = render_event(
+            42,
             EventKind::JobFailed,
             &json!({
                 "job_id": "job-1",
@@ -192,7 +193,7 @@ mod tests {
         );
         let lines: Vec<&str> = message.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "[fornax] job_failed: job job-1 failed on s1");
+        assert_eq!(lines[0], "[fornax] #42 job_failed: job job-1 failed on s1");
         assert!(lines[1].starts_with("Next: "));
         let parsed: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(parsed["event"], "job_failed");
@@ -202,7 +203,7 @@ mod tests {
 
     #[test]
     fn renderer_handles_missing_placeholders_gracefully() {
-        let message = render_event(EventKind::TrainingDiverged, &json!({"job_id": "job-9", "session": "g4"}));
-        assert!(message.starts_with("[fornax] training_diverged: job job-9 on g4 diverged (unknown)\nNext: "));
+        let message = render_event(7, EventKind::TrainingDiverged, &json!({"job_id": "job-9", "session": "g4"}));
+        assert!(message.starts_with("[fornax] #7 training_diverged: job job-9 on g4 diverged (unknown)\nNext: "));
     }
 }

@@ -690,6 +690,27 @@ fn opt_json_text(value: &Option<Value>) -> Option<String> {
     value.as_ref().map(Value::to_string)
 }
 
+pub(crate) fn insert_event_notification(
+    conn: &Connection,
+    thread: &str,
+    kind: crate::events::EventKind,
+    wait_id: Option<&str>,
+    job_id: Option<&str>,
+    payload: &Value,
+    now: f64,
+    next_attempt_at: f64,
+) -> DbResult<NotificationRow> {
+    conn.execute(
+        "insert into agent_notifications(created_at, thread, kind, wait_id, job_id, message, attempts, next_attempt_at)
+         values(?,?,?,?,?,'',0,?)",
+        params![now, thread, kind.name(), wait_id, job_id, next_attempt_at],
+    )?;
+    let id = conn.last_insert_rowid();
+    let message = crate::events::render_event(id, kind, payload);
+    conn.execute("update agent_notifications set message=? where id=?", params![message, id])?;
+    conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
+}
+
 impl Store {
     pub fn open(db_path: &Path) -> Result<Store, String> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1611,6 +1632,24 @@ impl Store {
         )?;
         let id = conn.last_insert_rowid();
         conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_event_notification(
+        &self,
+        thread: &str,
+        kind: crate::events::EventKind,
+        wait_id: Option<&str>,
+        job_id: Option<&str>,
+        payload: &Value,
+        now: f64,
+        next_attempt_at: f64,
+    ) -> DbResult<NotificationRow> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = insert_event_notification(&tx, thread, kind, wait_id, job_id, payload, now, next_attempt_at)?;
+        tx.commit()?;
+        Ok(row)
     }
 
     pub fn due_notifications(&self, now: f64) -> DbResult<Vec<NotificationRow>> {
