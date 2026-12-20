@@ -170,3 +170,57 @@ fn healthy_journal_reports_no_failures() {
     let compact = call_tool(&h.engine, "fornax_overview", &json!({"refresh": false})).unwrap();
     assert!(compact.get("journal_write_failures").is_none());
 }
+
+fn block_outbox_inserts(h: &Harness) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(h.engine.cfg.db_path()).unwrap();
+    conn.execute_batch(
+        "create trigger block_outbox before insert on agent_notifications begin select raise(abort, 'outbox unavailable'); end;",
+    )
+    .unwrap();
+    conn
+}
+
+#[test]
+fn timed_out_wait_stays_queued_until_its_notification_is_written() {
+    let h = harness(vec![]);
+    let wait = h
+        .engine
+        .enqueue_wait_with_launch("late", &["A100".to_string()], false, 30, 10, Some(TEST_THREAD_ID), None, None, 0.0)
+        .unwrap();
+    let wait_id = wait["wait_id"].as_str().unwrap().to_string();
+    let deadline = h.engine.store.get_wait(&wait_id).unwrap().unwrap().deadline_at;
+    let outbox = block_outbox_inserts(&h);
+
+    assert!(h.engine.process_queue_at(deadline + 1.0).is_err());
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "queued");
+    assert!(h.engine.store.list_notifications().unwrap().is_empty());
+
+    outbox.execute_batch("drop trigger block_outbox").unwrap();
+    h.engine.process_queue_at(deadline + 2.0).unwrap();
+    h.engine.deliver_due_notifications(deadline + 2.0).unwrap();
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "timed_out");
+    assert_eq!(h.waker.count("gpu_wait_timed_out"), 1);
+}
+
+#[test]
+fn failed_wait_stays_queued_until_its_notification_is_written() {
+    let h = harness(vec![live("train-1", "A100")]);
+    h.engine.poll_at(1_000.0).unwrap();
+    let wait = h
+        .engine
+        .enqueue_wait_with_launch("train-1", &["G4".to_string()], false, 600, 10, Some(TEST_THREAD_ID), None, None, 1000.0)
+        .unwrap();
+    let wait_id = wait["wait_id"].as_str().unwrap().to_string();
+    let created = h.engine.store.get_wait(&wait_id).unwrap().unwrap().created_at;
+    let outbox = block_outbox_inserts(&h);
+
+    assert!(h.engine.process_queue_at(created + 1.0).is_err());
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "queued");
+    assert!(h.engine.store.list_notifications().unwrap().is_empty());
+
+    outbox.execute_batch("drop trigger block_outbox").unwrap();
+    h.engine.process_queue_at(created + 30.0).unwrap();
+    h.engine.deliver_due_notifications(created + 30.0).unwrap();
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "failed");
+    assert_eq!(h.waker.count("gpu_wait_failed"), 1);
+}

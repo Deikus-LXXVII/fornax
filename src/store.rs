@@ -1570,18 +1570,32 @@ impl Store {
         Ok(())
     }
 
-    pub fn finish_wait(
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_unallocated_wait(
         &self,
         wait_id: &str,
         status: &str,
-        allocated_tier: Option<&str>,
-        error: Option<&str>,
+        error: &str,
+        notify_thread: Option<&str>,
+        kind: crate::events::EventKind,
+        payload: &Value,
+        now: f64,
     ) -> DbResult<bool> {
-        let changed = self.conn().execute(
-            "update gpu_wait_queue set status=?, allocated_tier=?, error=? where wait_id=? and status='queued'",
-            params![status, allocated_tier, error, wait_id],
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "update gpu_wait_queue set status=?, allocated_tier=null, error=? where wait_id=? and status='queued'",
+            params![status, error, wait_id],
         )?;
-        Ok(changed == 1)
+        let notified = match notify_thread.filter(|_| changed == 1) {
+            Some(thread) => {
+                insert_event_notification(&tx, thread, kind, Some(wait_id), None, payload, now, now)?;
+                true
+            }
+            None => false,
+        };
+        tx.commit()?;
+        Ok(notified)
     }
 
     #[allow(clippy::too_many_arguments)]

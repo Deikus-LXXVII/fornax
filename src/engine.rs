@@ -601,16 +601,6 @@ impl Engine {
         Ok(true)
     }
 
-    fn enqueue_wait_event(&self, wait: &WaitRow, kind: EventKind, payload: &Value, now: f64) -> ToolResult<bool> {
-        let Some(thread) = wait.notify_thread.as_deref() else {
-            return Ok(false);
-        };
-        self.store
-            .enqueue_event_notification(thread, kind, Some(&wait.wait_id), None, payload, now, now)?;
-        self.notification_waker.wake();
-        Ok(true)
-    }
-
     pub fn deliver_due_notifications(&self, now: f64) -> ToolResult<DeliveryBatchOutcome> {
         let _guard = self.notification_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.store.maintain_notifications(now)?;
@@ -1263,23 +1253,23 @@ impl Engine {
             }
             return Ok(());
         }
-        if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
-            if self.store.finish_wait(&wait.wait_id, "timed_out", None, Some("max_wait_sec elapsed"))? {
-                let payload = self.wait_payload(
-                    wait,
-                    "gpu_wait_timed_out",
-                    "timed_out",
-                    None,
-                    Some("max_wait_sec elapsed"),
-                );
-                self.enqueue_wait_event(wait, EventKind::GpuWaitTimedOut, &payload, now)?;
-            }
-            return Ok(());
-        }
-        let message = queue_failure_message(result);
-        if self.store.finish_wait(&wait.wait_id, "failed", None, Some(&message))? {
-            let payload = self.wait_payload(wait, "gpu_wait_failed", "failed", None, Some(&message));
-            self.enqueue_wait_event(wait, EventKind::GpuWaitFailed, &payload, now)?;
+        let (kind, status, message) = if result.get("timed_out").and_then(Value::as_bool) == Some(true) {
+            (EventKind::GpuWaitTimedOut, "timed_out", "max_wait_sec elapsed".to_string())
+        } else {
+            (EventKind::GpuWaitFailed, "failed", queue_failure_message(result))
+        };
+        let payload = self.wait_payload(wait, kind.name(), status, None, Some(&message));
+        let notified = self.store.settle_unallocated_wait(
+            &wait.wait_id,
+            status,
+            &message,
+            wait.notify_thread.as_deref(),
+            kind,
+            &payload,
+            now,
+        )?;
+        if notified {
+            self.notification_waker.wake();
         }
         Ok(())
     }
