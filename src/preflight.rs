@@ -1,4 +1,4 @@
-use crate::capabilities::validate_proc_pattern;
+use crate::capabilities::{validate_proc_pattern, PRECISIONS};
 use crate::colab::rate_key;
 use crate::delivery::ArtifactSpec;
 use crate::errors::{CapabilityValidationError, ValidationResult};
@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 
 pub const BIG_GPU_TIERS: [&str; 3] = ["A100", "G4", "H100"];
 pub const BIG_GPU_MIN_VRAM_FRACTION: f64 = 0.35;
-pub const PRECISIONS: [&str; 6] = ["bf16", "fp16", "fp32", "fp8", "int4", "int8"];
 
 pub fn tier_hardware(tier: &str) -> (Option<f64>, Option<f64>) {
     match tier {

@@ -1,6 +1,6 @@
+use crate::capabilities::PRECISIONS;
 use crate::colab::rate_key;
 use crate::errors::{CapabilityValidationError, ValidationResult};
-use crate::preflight::PRECISIONS;
 use crate::store::{Job, Store};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};

@@ -24,6 +24,7 @@ static NESTED_QUANTIFIER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\([^)]*[+*?]\)[+*?{]").expect("nested regex"));
 
 pub const CANONICAL_ACCELERATORS: [&str; 8] = ["H100", "G4", "A100", "L4", "T4", "v6e1", "v5e1", "CPU"];
+pub const PRECISIONS: [&str; 6] = ["bf16", "fp16", "fp32", "fp8", "int4", "int8"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcceleratorSpec {
