@@ -1,6 +1,5 @@
-use crate::colab::Colab;
+use crate::colab::{verify_active_session_on, Colab};
 use crate::config::Config;
-use crate::engine::verify_active_session_on;
 use crate::errors::{CapabilityValidationError, ToolError, ToolResult};
 use crate::relay_helper::{
     build_vm_install_script, render_relay_config, HELPER_FILE_NAME, HELPER_VM_PATH, RELAY_CONFIG_VM_PATH,

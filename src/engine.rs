@@ -1,6 +1,6 @@
 use crate::capabilities::{validate_existing_session_arg, validate_proc_pattern};
 use crate::errors::CapabilityValidationError;
-use crate::colab::{Colab, StopOutcome};
+use crate::colab::{verify_active_session_on, Colab, StopOutcome};
 use crate::config::Config;
 use crate::delivery::{ArtifactSpec, Stage};
 use crate::diagnosis::diagnose;
@@ -197,31 +197,6 @@ fn compact_payload(entries: Vec<(&str, Value)>) -> Value {
         }
     }
     Value::Object(map)
-}
-
-fn session_not_found(requested: &str, active: Vec<String>) -> CapabilityValidationError {
-    let hint = if active.is_empty() {
-        "No active Colab sessions exist. Allocate one first with fornax_wait_gpu.".to_string()
-    } else {
-        format!("Active sessions: {}. Allocate one first with fornax_wait_gpu.", active.join(", "))
-    };
-    CapabilityValidationError::new(
-        "session_not_found",
-        format!("active Colab session '{requested}' does not exist"),
-        "session",
-        json!(requested),
-        json!(active),
-        hint,
-    )
-}
-
-pub fn verify_active_session_on(colab: &dyn Colab, session: &str) -> ToolResult<String> {
-    let clean_session = validate_existing_session_arg(session)?;
-    let listed = colab.list_sessions();
-    if listed.ok && listed.find_active(&clean_session).is_none() {
-        return Err(session_not_found(&clean_session, listed.active_names()).into());
-    }
-    Ok(clean_session)
 }
 
 fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Result<(), CapabilityValidationError> {
