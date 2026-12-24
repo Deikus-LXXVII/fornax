@@ -6,7 +6,7 @@ use crate::relay_helper::{
     build_vm_install_script, render_relay_config, HELPER_FILE_NAME, HELPER_VM_PATH, RELAY_CONFIG_VM_PATH,
     TRANSFER_HELPER_PY,
 };
-use crate::relay_server::{validate_job_id, validate_relpath, MAX_TTL_SEC, MIN_TTL_SEC};
+use crate::relay_contract::{validate_job_id, validate_relpath, MAX_TTL_SEC, MIN_RELAY_TOKEN_TTL_SEC, MIN_TTL_SEC};
 use crate::scrub::scrub_secrets;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -303,11 +303,11 @@ pub fn install_staged_relay_on_session(
     let remaining = status["expires_at"]
         .as_f64()
         .map_or(0.0, |expires_at| expires_at - crate::util::now_ts());
-    if remaining < crate::delivery::MIN_RELAY_TOKEN_TTL_SEC {
+    if remaining < MIN_RELAY_TOKEN_TTL_SEC {
         return Err(runtime(format!(
             "the relay token for '{relay_job_id}' expires in {} s, below the {} s minimum; stage it again with a longer ttl_sec",
             remaining.max(0.0).round(),
-            crate::delivery::MIN_RELAY_TOKEN_TTL_SEC
+            MIN_RELAY_TOKEN_TTL_SEC
         )));
     }
     let ttl_sec = (remaining.round() as i64).clamp(MIN_TTL_SEC, MAX_TTL_SEC);
