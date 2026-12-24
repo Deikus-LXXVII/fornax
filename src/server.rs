@@ -1,5 +1,5 @@
 use crate::engine::Engine;
-use crate::http::{constant_time_eq, read_request, write_response, Request};
+use crate::http::{constant_time_eq, read_request, write_response, Request, LOOPBACK_HOSTS};
 use crate::mcp::{outcome_to_wire, DirectBackend};
 use crate::overview::{full_overview, render_prometheus_metrics};
 use crate::tools::{call_tool_for_thread, tools_list};
@@ -9,8 +9,6 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
-
-pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {

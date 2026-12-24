@@ -1,8 +1,9 @@
 use crate::config::{Config, DEFAULT_KEYCHAIN_SERVICE};
 use crate::engine::Engine;
+use crate::http::LOOPBACK_HOSTS;
 use crate::ipc;
 use crate::runtime::build_engine;
-use crate::server::{serve_connection, Origin, ServerContext, LOOPBACK_HOSTS};
+use crate::server::{serve_connection, Origin, ServerContext};
 use crate::util::{iso_utc, keychain_secret, now_ts};
 use std::fs;
 use std::io::Write;

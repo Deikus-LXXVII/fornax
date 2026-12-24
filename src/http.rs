@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 #[derive(Debug, Clone)]
 pub struct Request {
