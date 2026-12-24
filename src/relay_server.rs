@@ -1,7 +1,6 @@
 use crate::config::{default_data_dir, expand_home};
-use crate::http::{constant_time_eq, percent_decode, write_response, MAX_BODY_BYTES, MAX_HEADER_BYTES};
+use crate::http::{constant_time_eq, percent_decode, write_response, LOOPBACK_HOSTS, MAX_BODY_BYTES, MAX_HEADER_BYTES};
 use crate::scrub::scrub_colab_output;
-use crate::server::LOOPBACK_HOSTS;
 use crate::util::{ensure_private_dir, now_ts, run_process, truncate_chars, which};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
