@@ -2,7 +2,8 @@ use crate::capabilities::{validate_existing_session_arg, validate_proc_pattern};
 use crate::errors::CapabilityValidationError;
 use crate::colab::{verify_active_session_on, Colab, StopOutcome};
 use crate::config::Config;
-use crate::delivery::{ArtifactSpec, Stage};
+use crate::delivery::{ArtifactSpec, Delivery, Stage};
+use crate::delivery_runner::{self, DeliveryClock, DeliveryContext, ElapsedSource, ExhaustedDelivery};
 use crate::diagnosis::diagnose;
 use crate::efficiency::{
     detect_inefficiency, is_gpu_tier, sample_from_probe, ALERT_LOW_GPU, ALERT_LOW_VRAM, NOTIFIED_LOW_GPU,
@@ -176,7 +177,7 @@ pub struct Engine {
     queue_processor_active: AtomicBool,
     pub(crate) delivery_inflight: Arc<Mutex<HashSet<String>>>,
     pub(crate) relay_reconcile_at: Mutex<f64>,
-    pub(crate) delivery_elapsed_source: crate::delivery::ElapsedSource,
+    pub(crate) delivery_elapsed_source: ElapsedSource,
     artifact_launch_lock: Mutex<()>,
     notification_lock: Mutex<()>,
     rejected_login_digest: Mutex<Option<String>>,
@@ -264,7 +265,7 @@ impl Engine {
             queue_processor_active: AtomicBool::new(false),
             delivery_inflight: Arc::new(Mutex::new(HashSet::new())),
             relay_reconcile_at: Mutex::new(0.0),
-            delivery_elapsed_source: crate::delivery::real_elapsed_source(),
+            delivery_elapsed_source: delivery_runner::real_elapsed_source(),
             artifact_launch_lock: Mutex::new(()),
             notification_lock: Mutex::new(()),
             rejected_login_digest: Mutex::new(None),
@@ -303,7 +304,7 @@ impl Engine {
         thread.is_some() && self.t3_login_state(now).is_valid()
     }
 
-    pub fn with_delivery_elapsed_source(mut self, source: crate::delivery::ElapsedSource) -> Engine {
+    pub fn with_delivery_elapsed_source(mut self, source: ElapsedSource) -> Engine {
         self.delivery_elapsed_source = source;
         self
     }
@@ -892,6 +893,125 @@ impl Engine {
 
     pub fn verify_active_session(&self, session: &str) -> ToolResult<String> {
         verify_active_session_on(self.colab.as_ref(), session)
+    }
+
+    fn delivery_context(&self) -> DeliveryContext<'_> {
+        DeliveryContext {
+            cfg: &self.cfg,
+            colab: self.colab.as_ref(),
+            store: self.store.as_ref(),
+        }
+    }
+
+    fn enqueue_exhausted_delivery(&self, exhausted: ExhaustedDelivery) {
+        if let Ok(Some(job)) = self.store.get_job(&exhausted.job_id) {
+            let _ = self.enqueue_job_event(
+                &job,
+                EventKind::DeliveryFailed,
+                None,
+                vec![
+                    ("step", json!(exhausted.step.as_str())),
+                    ("error", json!(exhausted.error)),
+                    ("failures", json!(exhausted.failures)),
+                ],
+                exhausted.at,
+            );
+        }
+    }
+
+    pub fn process_deliveries_now(&self) -> ToolResult<usize> {
+        self.process_deliveries_at(now_ts())
+    }
+
+    pub fn reconcile_relay_copies(&self, now: f64) -> ToolResult<usize> {
+        delivery_runner::reconcile_relay_copies(&self.cfg, &self.store, &self.relay_reconcile_at, now)
+    }
+
+    pub fn process_deliveries_at(&self, now: f64) -> ToolResult<usize> {
+        let context = self.delivery_context();
+        let housekeeping_changed = delivery_runner::deliveries_housekeeping(&context, &self.relay_reconcile_at, now)?;
+        let snapshots = self.store.due_deliveries(now)?;
+        let processed = self.process_snapshots(&snapshots, now)?;
+        if processed > 0 || housekeeping_changed {
+            self.waker.wake();
+        }
+        Ok(processed)
+    }
+
+    pub fn process_delivery_snapshots_at(&self, snapshots: &[Delivery], now: f64) -> ToolResult<usize> {
+        let processed = self.process_snapshots(snapshots, now)?;
+        if processed > 0 {
+            self.waker.wake();
+        }
+        Ok(processed)
+    }
+
+    fn process_snapshots(&self, snapshots: &[Delivery], now: f64) -> ToolResult<usize> {
+        let context = self.delivery_context();
+        let clock = DeliveryClock::starting_at(now, &self.delivery_elapsed_source);
+        let mut processed = 0;
+        for snapshot in snapshots {
+            let Some(_claim) = delivery_runner::claim_delivery(&self.delivery_inflight, &snapshot.job_id) else {
+                continue;
+            };
+            let outcome = delivery_runner::run_claimed_delivery(&context, &snapshot.job_id, &clock)?;
+            if let Some(exhausted) = outcome.exhausted {
+                self.enqueue_exhausted_delivery(exhausted);
+            }
+            if outcome.progress.changed_state() {
+                processed += 1;
+            }
+        }
+        Ok(processed)
+    }
+
+    pub fn spawn_due_deliveries(self: &Arc<Engine>, now: f64) -> ToolResult<usize> {
+        Ok(self.spawn_due_deliveries_joinable(now)?.len())
+    }
+
+    pub fn spawn_due_deliveries_joinable(self: &Arc<Engine>, now: f64) -> ToolResult<Vec<std::thread::JoinHandle<()>>> {
+        let context = self.delivery_context();
+        if delivery_runner::deliveries_housekeeping(&context, &self.relay_reconcile_at, now)? {
+            self.waker.wake();
+        }
+        let mut workers = Vec::new();
+        for delivery in self.store.due_deliveries(now)? {
+            let job_id = delivery.job_id;
+            let Some(claim) = delivery_runner::claim_delivery(&self.delivery_inflight, &job_id) else {
+                continue;
+            };
+            let engine = Arc::clone(self);
+            workers.push(std::thread::spawn(move || {
+                let _claim = claim;
+                let clock = DeliveryClock::starting_at(now, &engine.delivery_elapsed_source);
+                let context = engine.delivery_context();
+                match delivery_runner::run_claimed_delivery(&context, &job_id, &clock) {
+                    Ok(outcome) => {
+                        if let Some(exhausted) = outcome.exhausted {
+                            engine.enqueue_exhausted_delivery(exhausted);
+                        }
+                        if outcome.progress.changed_state() {
+                            engine.waker.wake();
+                            engine.delivery_waker.wake();
+                        }
+                    }
+                    Err(error) => eprintln!("fornax delivery {job_id} error: {error}"),
+                }
+            }));
+        }
+        Ok(workers)
+    }
+
+    pub fn job_payload_with_delivery(&self, job: &Job, now: f64) -> ToolResult<Value> {
+        delivery_runner::job_payload_with_delivery(&self.store, job, now)
+    }
+
+    pub fn ensure_relay_job_unclaimed(&self, spec: &ArtifactSpec) -> ToolResult<()> {
+        delivery_runner::ensure_relay_job_unclaimed(&self.store, spec)
+    }
+
+    pub fn check_relay_ready_for(&self, session: &str, spec: &ArtifactSpec) -> Result<(), CapabilityValidationError> {
+        delivery_runner::check_relay_ready_for(&self.cfg, self.colab.as_ref(), session, spec)
     }
 
     pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
