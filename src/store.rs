@@ -1,5 +1,5 @@
 use crate::colab::{LiveSession, UsageInfo};
-use crate::delivery::ArtifactSpec;
+use crate::delivery::{ArtifactSpec, UPLOAD_HOLD_MAX_SEC};
 use crate::efficiency::EfficiencyState;
 use crate::scrub::scrub_colab_output;
 use crate::telemetry::{parse_training_progress, JobProbe, VmProbe};
@@ -183,6 +183,29 @@ const EXPERIMENT_JOB_MIGRATIONS: [(&str, &str); 3] = [
     ("telemetry_json", "text"),
     ("card_json", "text"),
 ];
+
+pub const DELIVERY_SCHEMA: &str = "
+create table if not exists deliveries(
+    job_id text primary key,
+    spec_json text not null,
+    reached text not null default 'pending',
+    failed_step text,
+    error text,
+    failures int not null default 0,
+    next_attempt_at real,
+    job_outcome text,
+    verification text,
+    warnings_json text not null default '[]',
+    results_count int not null default 0,
+    results_bytes int not null default 0,
+    relay_purge_at real,
+    relay_copy_gone int not null default 0,
+    created_at real not null,
+    updated_at real not null
+);
+";
+
+pub const DELIVERY_MIGRATIONS: [(&str, &str); 1] = [("relay_copy_gone", "int not null default 0")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LossPoint {
@@ -712,6 +735,27 @@ fn opt_json_text(value: &Option<Value>) -> Option<String> {
     value.as_ref().map(Value::to_string)
 }
 
+pub fn upload_holds_session(conn: &Connection, session: &str, now: f64) -> DbResult<bool> {
+    let holding: i64 = conn.query_row(
+        "select count(*) from deliveries d join jobs j on j.job_id = d.job_id
+         where j.session_name = ?1 and j.status in ('completed', 'failed')
+           and d.reached in ('pending', 'training_completed')
+           and (d.failed_step is null or d.next_attempt_at is not null)
+           and ?2 - coalesce(j.finished_at, j.created_at) < ?3",
+        params![session, now, UPLOAD_HOLD_MAX_SEC],
+        |row| row.get(0),
+    )?;
+    Ok(holding > 0)
+}
+
+pub fn insert_delivery(conn: &Connection, job_id: &str, spec: &ArtifactSpec, now: f64) -> DbResult<()> {
+    conn.execute(
+        "insert or ignore into deliveries(job_id, spec_json, created_at, updated_at) values(?1, ?2, ?3, ?3)",
+        params![job_id, spec.to_json().to_string(), now],
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_event_notification(
     conn: &Connection,
@@ -811,8 +855,8 @@ impl Store {
             ensure_column(&conn, "agent_notifications", column, declaration)?;
         }
         ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
-        conn.execute_batch(crate::delivery_store::DELIVERY_SCHEMA)?;
-        for (column, declaration) in crate::delivery_store::DELIVERY_MIGRATIONS {
+        conn.execute_batch(DELIVERY_SCHEMA)?;
+        for (column, declaration) in DELIVERY_MIGRATIONS {
             ensure_column(&conn, "deliveries", column, declaration)?;
         }
         Ok(())
@@ -1137,7 +1181,7 @@ impl Store {
                 [session],
             )?;
             if let Some(spec) = artifacts {
-                crate::delivery_store::insert_delivery(&tx, &job_id, spec, now)?;
+                insert_delivery(&tx, &job_id, spec, now)?;
             }
             tx.commit()?;
         }
@@ -1443,7 +1487,7 @@ impl Store {
             [session],
             |row| row.get(0),
         )?;
-        if blocking > 0 || crate::delivery_store::upload_holds_session(&conn, session, now)? {
+        if blocking > 0 || upload_holds_session(&conn, session, now)? {
             return Ok(false);
         }
         let job_deadline: Option<f64> = conn.query_row(

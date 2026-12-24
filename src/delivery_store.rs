@@ -1,32 +1,7 @@
-use crate::delivery::{
-    ArtifactSpec, Delivery, Failure, Stage, MAX_RETRIES, RETRY_BACKOFF_SEC, UPLOAD_HOLD_MAX_SEC,
-};
-use crate::store::{DbResult, Store};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use crate::delivery::{ArtifactSpec, Delivery, Failure, Stage, MAX_RETRIES, RETRY_BACKOFF_SEC};
+use crate::store::{insert_delivery, DbResult, Store};
+use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Value};
-
-pub const DELIVERY_SCHEMA: &str = "
-create table if not exists deliveries(
-    job_id text primary key,
-    spec_json text not null,
-    reached text not null default 'pending',
-    failed_step text,
-    error text,
-    failures int not null default 0,
-    next_attempt_at real,
-    job_outcome text,
-    verification text,
-    warnings_json text not null default '[]',
-    results_count int not null default 0,
-    results_bytes int not null default 0,
-    relay_purge_at real,
-    relay_copy_gone int not null default 0,
-    created_at real not null,
-    updated_at real not null
-);
-";
-
-pub const DELIVERY_MIGRATIONS: [(&str, &str); 1] = [("relay_copy_gone", "int not null default 0")];
 
 const DELIVERY_LIST_LIMIT: i64 = 200;
 const ORPHAN_DELIVERY_ERROR: &str = "the job record for this delivery no longer exists";
@@ -75,27 +50,6 @@ fn delivery_from_row(row: &Row<'_>) -> DbResult<Delivery> {
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
-}
-
-pub fn upload_holds_session(conn: &Connection, session: &str, now: f64) -> DbResult<bool> {
-    let holding: i64 = conn.query_row(
-        "select count(*) from deliveries d join jobs j on j.job_id = d.job_id
-         where j.session_name = ?1 and j.status in ('completed', 'failed')
-           and d.reached in ('pending', 'training_completed')
-           and (d.failed_step is null or d.next_attempt_at is not null)
-           and ?2 - coalesce(j.finished_at, j.created_at) < ?3",
-        params![session, now, UPLOAD_HOLD_MAX_SEC],
-        |row| row.get(0),
-    )?;
-    Ok(holding > 0)
-}
-
-pub fn insert_delivery(conn: &Connection, job_id: &str, spec: &ArtifactSpec, now: f64) -> DbResult<()> {
-    conn.execute(
-        "insert or ignore into deliveries(job_id, spec_json, created_at, updated_at) values(?1, ?2, ?3, ?3)",
-        params![job_id, spec.to_json().to_string(), now],
-    )?;
-    Ok(())
 }
 
 impl Store {
