@@ -21,6 +21,7 @@ pub mod overview;
 pub mod plan;
 pub mod preflight;
 pub mod relay_client;
+pub mod relay_contract;
 pub mod relay_helper;
 pub mod relay_server;
 pub mod runtime;
