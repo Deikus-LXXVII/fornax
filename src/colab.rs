@@ -2,7 +2,7 @@ use crate::capabilities::{
     probe_cli_capabilities, validate_existing_session_arg, validate_runtime_request,
     validate_session_name, CliCapabilities,
 };
-use crate::errors::ValidationResult;
+use crate::errors::{CapabilityValidationError, ToolResult, ValidationResult};
 use crate::scrub::scrub_colab_output;
 use crate::util::{random_hex, run_process, truncate_chars, which};
 use regex::Regex;
@@ -694,6 +694,31 @@ impl Colab for ColabClient {
             Some(code),
         ))
     }
+}
+
+fn session_not_found(requested: &str, active: Vec<String>) -> CapabilityValidationError {
+    let hint = if active.is_empty() {
+        "No active Colab sessions exist. Allocate one first with fornax_wait_gpu.".to_string()
+    } else {
+        format!("Active sessions: {}. Allocate one first with fornax_wait_gpu.", active.join(", "))
+    };
+    CapabilityValidationError::new(
+        "session_not_found",
+        format!("active Colab session '{requested}' does not exist"),
+        "session",
+        json!(requested),
+        json!(active),
+        hint,
+    )
+}
+
+pub fn verify_active_session_on(colab: &dyn Colab, session: &str) -> ToolResult<String> {
+    let clean_session = validate_existing_session_arg(session)?;
+    let listed = colab.list_sessions();
+    if listed.ok && listed.find_active(&clean_session).is_none() {
+        return Err(session_not_found(&clean_session, listed.active_names()).into());
+    }
+    Ok(clean_session)
 }
 
 #[cfg(test)]
