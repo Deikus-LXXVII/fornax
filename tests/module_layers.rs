@@ -161,6 +161,15 @@ fn collect_use_tree(tokens: &[String], prefix: &[String], paths: &mut Vec<Module
     index
 }
 
+fn is_test_only(tokens_before_item: &[String]) -> bool {
+    let item_start = tokens_before_item
+        .iter()
+        .rposition(|token| matches!(token.as_str(), ";" | "{" | "}"))
+        .map_or(0, |position| position + 1);
+    let attributes = tokens_before_item[item_start..].concat();
+    attributes.contains("#[cfg(test)]") || attributes.contains("#[cfg(all(test,")
+}
+
 fn referenced_paths(module: &ModulePath, source: &str) -> Vec<ModulePath> {
     let tokens = tokenize(source);
     let mut paths = Vec::new();
@@ -178,8 +187,7 @@ fn referenced_paths(module: &ModulePath, source: &str) -> Vec<ModulePath> {
         let is_inline_module = tokens[index] == "mod" && tokens.get(index + 2).is_some_and(|token| token == "{");
         if is_inline_module {
             let end = matching_brace(&tokens, index + 2);
-            let under_test = index >= 7 && tokens[index - 7..index].concat() == "#[cfg(test)]";
-            if under_test {
+            if is_test_only(&tokens[..index]) {
                 index = end + 1;
             } else {
                 scope.push(tokens[index + 1].clone());
@@ -262,7 +270,9 @@ fn read_modules(root: &Path, directory: &Path, sources: &mut BTreeMap<ModulePath
             if module.last().is_some_and(|name| name == "mod") {
                 module.pop();
             }
-            if !matches!(module[0].as_str(), "main" | "lib" | "bin") {
+            let is_crate_root = module.len() == 1 && matches!(module[0].as_str(), "main" | "lib");
+            let is_extra_binary = module.len() > 1 && module[0] == "bin";
+            if !is_crate_root && !is_extra_binary {
                 sources.insert(module, fs::read_to_string(&path).unwrap());
             }
         }
@@ -327,10 +337,31 @@ fn cycle_detection_ignores_comments_literals_and_unit_tests() {
             const RAW: &str = r#"crate::engine::"D""#;
             const QUOTE: char = '"';
             #[cfg(test)]
-            mod tests { use crate::engine::E; }"##,
+            mod tests { use crate::engine::E; }
+            #[cfg(all(test, unix))]
+            #[allow(dead_code)]
+            pub(crate) mod unix_tests { use crate::engine::F; }"##,
         ),
         ("engine", "use crate::store::Store; fn borrow<'a>(value: &'a str) -> &'a str { value }"),
     ]);
     assert!(cycle_edges(&graph).is_empty());
     assert_eq!(graph[&vec!["engine".to_string()]].len(), 1);
+}
+
+#[test]
+fn a_nested_module_may_use_the_module_that_contains_it() {
+    let graph = graph_of(&[
+        ("server", "pub mod store; use crate::server::store::Store;"),
+        ("server::store", "use super::Config; use crate::server::Port;"),
+    ]);
+    assert!(cycle_edges(&graph).is_empty());
+}
+
+#[test]
+fn production_modules_after_a_test_module_still_count() {
+    let graph = graph_of(&[
+        ("store", "#[cfg(test)] mod tests { fn check() {} } mod rows { use crate::engine::Row; }"),
+        ("engine", "use crate::store::Store;"),
+    ]);
+    assert_eq!(cycle_edges(&graph), ["engine -> store", "store -> engine"]);
 }
