@@ -496,6 +496,10 @@ fn relay_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
 fn t3_login_command(args: &Args) -> Result<i32, i32> {
     let origin = args.value(&["--origin"]).unwrap_or_else(|| DEFAULT_T3_ORIGIN.to_string());
     let store = StoredT3LoginStore::new();
+    if let Err(message) = store.check_usable() {
+        eprintln!("error: {message}");
+        return Err(1);
+    }
     match run_t3_login_with(&origin, &store, T3_LOGIN_TIMEOUT, now_ts(), &open_url_in_browser) {
         Ok(outcome) => {
             print_json(&json!({

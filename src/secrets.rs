@@ -50,13 +50,18 @@ fn setting_in(text: &str, name: &str) -> Option<String> {
         .rfind(|value| !value.is_empty())
 }
 
-fn file_setting(name: &str) -> Option<String> {
-    setting_in(&std::fs::read_to_string(secrets_file()).ok()?, name)
+fn file_setting(name: &str) -> Result<Option<String>, String> {
+    let path = secrets_file();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(setting_in(&text, name)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
 }
 
 pub fn op_binary() -> String {
     environment_setting(OP_BINARY_VARIABLE)
-        .or_else(|| file_setting(OP_BINARY_VARIABLE))
+        .or_else(|| file_setting(OP_BINARY_VARIABLE).ok().flatten())
         .map(|raw| expand_home(&raw).to_string_lossy().into_owned())
         .unwrap_or_else(|| "op".to_string())
 }
@@ -102,20 +107,22 @@ pub fn resolve_value(value: &str) -> Result<String, String> {
     read_cached(value).ok_or_else(|| format!("1Password could not read {value}"))
 }
 
-pub fn configured_reference(name: &str) -> Option<String> {
-    let value = environment_setting(name).or_else(|| file_setting(name))?;
-    if is_reference(&value) {
-        return Some(value);
+pub fn configured_reference(name: &str) -> Result<Option<String>, String> {
+    let configured = match environment_setting(name) {
+        Some(value) => Some(value),
+        None => file_setting(name)?,
+    };
+    match configured {
+        Some(value) if !is_reference(&value) => Err(format!("{name} is not an {REFERENCE_PREFIX} reference")),
+        reference => Ok(reference),
     }
-    eprintln!("{name} is set but is not an {REFERENCE_PREFIX} reference");
-    Some(String::new())
 }
 
 pub fn configured_secret(name: &str) -> Result<Option<String>, String> {
     if let Some(value) = environment_setting(name) {
         return resolve_value(&value).map(Some);
     }
-    match file_setting(name) {
+    match file_setting(name)? {
         None => Ok(None),
         Some(value) if is_reference(&value) => resolve_value(&value).map(Some),
         Some(_) => Err(format!("{name} in {} is not an {REFERENCE_PREFIX} reference", secrets_file().display())),

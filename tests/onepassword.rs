@@ -52,6 +52,9 @@ fn references_in_the_secrets_file_are_read_once_through_the_op_command() {
     assert!(configured_secret("PLAIN_SECRET").is_err());
     assert_eq!(configured_secret("DIRECT_SECRET"), Ok(Some("from-environment".to_string())));
     assert_eq!(configured_secret("UNSET_SECRET"), Ok(None));
+    std::env::set_var("FORNAX_SECRETS_FILE", &directory.path);
+    assert!(configured_secret("UNSET_SECRET").is_err());
+    std::env::set_var("FORNAX_SECRETS_FILE", &secrets_file);
     assert_eq!(
         recorded_calls(directory.path.as_path()),
         ["read --no-newline op://vault/good/credential", "read --no-newline op://vault/absent/credential"]

@@ -247,34 +247,36 @@ type SecurityRunner = Arc<dyn Fn(&[String], Option<&str>, Duration) -> crate::ut
 enum LoginItem {
     Keychain { service: String },
     OnePassword { reference: String },
+    Unusable { reason: String },
 }
 
 impl LoginItem {
     fn configured() -> Self {
         match configured_reference("FORNAX_T3_LOGIN") {
-            Some(reference) => LoginItem::OnePassword { reference },
-            None => LoginItem::Keychain { service: T3_LOGIN_KEYCHAIN_SERVICE.to_string() },
+            Ok(Some(reference)) => LoginItem::OnePassword { reference },
+            Ok(None) => LoginItem::Keychain { service: T3_LOGIN_KEYCHAIN_SERVICE.to_string() },
+            Err(reason) => LoginItem::Unusable { reason },
         }
     }
 
     fn program(&self) -> String {
         match self {
             LoginItem::Keychain { .. } => "security".to_string(),
-            LoginItem::OnePassword { .. } => secrets::op_binary(),
+            LoginItem::OnePassword { .. } | LoginItem::Unusable { .. } => secrets::op_binary(),
         }
     }
 
     fn label(&self) -> &'static str {
         match self {
             LoginItem::Keychain { .. } => "Keychain",
-            LoginItem::OnePassword { .. } => "1Password",
+            LoginItem::OnePassword { .. } | LoginItem::Unusable { .. } => "1Password",
         }
     }
 
     fn timeout(&self) -> Duration {
         match self {
             LoginItem::Keychain { .. } => KEYCHAIN_SECURITY_TIMEOUT,
-            LoginItem::OnePassword { .. } => ONEPASSWORD_TIMEOUT,
+            LoginItem::OnePassword { .. } | LoginItem::Unusable { .. } => ONEPASSWORD_TIMEOUT,
         }
     }
 
@@ -284,6 +286,7 @@ impl LoginItem {
                 vec!["find-generic-password".to_string(), "-s".to_string(), service.clone(), "-w".to_string()]
             }
             LoginItem::OnePassword { reference } => secrets::read_arguments(reference),
+            LoginItem::Unusable { .. } => Vec::new(),
         }
     }
 
@@ -292,7 +295,7 @@ impl LoginItem {
             LoginItem::Keychain { .. } if login.is_some() => KEYCHAIN_HIT_TTL,
             LoginItem::Keychain { .. } => KEYCHAIN_MISS_TTL,
             LoginItem::OnePassword { .. } if login.is_some_and(|held| held.expires_at > now_ts()) => secrets::HIT_TTL,
-            LoginItem::OnePassword { .. } => secrets::MISS_TTL,
+            LoginItem::OnePassword { .. } | LoginItem::Unusable { .. } => secrets::MISS_TTL,
         }
     }
 }
@@ -305,7 +308,11 @@ fn replace_item_field(item_json: &str, section: Option<&str>, field: &str, value
         .iter_mut()
         .find(|candidate| {
             let names_match = |part: &Value, name: &str| part["id"] == name || part["label"] == name;
-            names_match(candidate, field) && section.is_none_or(|name| names_match(&candidate["section"], name))
+            let section_matches = match section {
+                Some(name) => names_match(&candidate["section"], name),
+                None => candidate["section"].is_null(),
+            };
+            names_match(candidate, field) && section_matches
         })?;
     target["value"] = json!(value);
     Some(item.to_string())
@@ -345,7 +352,15 @@ impl StoredT3LoginStore {
         }
     }
 
+    pub fn check_usable(&self) -> Result<(), String> {
+        match &self.item {
+            LoginItem::Unusable { reason } => Err(reason.clone()),
+            _ => Ok(()),
+        }
+    }
+
     fn read_item(&self) -> Option<T3Login> {
+        self.check_usable().ok()?;
         let output = (self.runner)(&self.item.read_arguments(), None, self.item.timeout());
         if !succeeded(&output) {
             return None;
@@ -380,6 +395,9 @@ impl StoredT3LoginStore {
     fn write_to_onepassword(&self, reference: &str, encoded: &str) -> bool {
         let segments: Vec<&str> =
             reference.strip_prefix(secrets::REFERENCE_PREFIX).unwrap_or_default().split('/').collect();
+        if segments.contains(&"") {
+            return false;
+        }
         let (vault, item, section, field) = match segments[..] {
             [vault, item, field] => (vault, item, None, field),
             [vault, item, section, field] => (vault, item, Some(section), field),
@@ -475,10 +493,12 @@ impl T3LoginStore for StoredT3LoginStore {
         if has_control_chars(&login.origin) || has_control_chars(&login.client_id) || has_control_chars(&login.access_token) {
             return Err("refusing to store T3 login containing control characters".to_string());
         }
+        self.check_usable()?;
         let encoded = login.to_json().to_string();
         let written = match &self.item {
             LoginItem::Keychain { service } => self.write_to_keychain(service, &encoded),
             LoginItem::OnePassword { reference } => self.write_to_onepassword(reference, &encoded),
+            LoginItem::Unusable { .. } => false,
         };
         if !written {
             return Err(format!("failed to save T3 login to {}", self.item.label()));
@@ -1380,6 +1400,18 @@ mod tests {
         assert_eq!(updated["fields"][0]["value"], "a");
         assert_eq!(updated["fields"][1]["value"], "new");
         assert!(replace_item_field(&item.to_string(), Some("absent"), "credential", "new").is_none());
+        assert!(replace_item_field(&item.to_string(), None, "credential", "new").is_none());
+    }
+
+    #[test]
+    fn unusable_login_setting_never_runs_a_command() {
+        let store = StoredT3LoginStore::with_item_runner(
+            LoginItem::Unusable { reason: "not a reference".to_string() },
+            Arc::new(|_args, _stdin, _timeout| panic!("no command may run")),
+        );
+        assert_eq!(store.load(), None);
+        assert_eq!(store.save(&login_expiring_at(4_000_000_000.0)), Err("not a reference".to_string()));
+        assert!(store.check_usable().is_err());
     }
 
     #[test]
