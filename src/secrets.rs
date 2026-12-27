@@ -107,13 +107,21 @@ pub fn resolve_value(value: &str) -> Result<String, String> {
     read_cached(value).ok_or_else(|| format!("1Password could not read {value}"))
 }
 
+pub fn reference_segments(reference: &str) -> Option<Vec<&str>> {
+    let segments: Vec<&str> = reference.strip_prefix(REFERENCE_PREFIX)?.split('/').collect();
+    let complete = matches!(segments.len(), 3 | 4) && !segments.contains(&"");
+    complete.then_some(segments)
+}
+
 pub fn configured_reference(name: &str) -> Result<Option<String>, String> {
     let configured = match environment_setting(name) {
         Some(value) => Some(value),
         None => file_setting(name)?,
     };
     match configured {
-        Some(value) if !is_reference(&value) => Err(format!("{name} is not an {REFERENCE_PREFIX} reference")),
+        Some(value) if reference_segments(&value).is_none() => {
+            Err(format!("{name} is not an {REFERENCE_PREFIX}vault/item/field reference"))
+        }
         reference => Ok(reference),
     }
 }
@@ -150,6 +158,15 @@ mod tests {
         assert_eq!(setting_in("NAME=\nNAME=first\nNAME=last\nNAME=\n", "NAME").as_deref(), Some("last"));
         assert_eq!(setting_in(text, "EMPTY"), None);
         assert_eq!(setting_in(text, "AME"), None);
+    }
+
+    #[test]
+    fn references_need_a_vault_an_item_and_a_field() {
+        assert_eq!(reference_segments("op://v/i/f").unwrap(), ["v", "i", "f"]);
+        assert_eq!(reference_segments("op://v/i/s/f").unwrap(), ["v", "i", "s", "f"]);
+        for broken in ["op://", "op://v/i", "op://v//f", "op://v/i/s/f/x", "v/i/f"] {
+            assert_eq!(reference_segments(broken), None, "{broken}");
+        }
     }
 
     #[test]

@@ -393,11 +393,7 @@ impl StoredT3LoginStore {
     }
 
     fn write_to_onepassword(&self, reference: &str, encoded: &str) -> bool {
-        let segments: Vec<&str> =
-            reference.strip_prefix(secrets::REFERENCE_PREFIX).unwrap_or_default().split('/').collect();
-        if segments.contains(&"") {
-            return false;
-        }
+        let segments = secrets::reference_segments(reference).unwrap_or_default();
         let (vault, item, section, field) = match segments[..] {
             [vault, item, field] => (vault, item, None, field),
             [vault, item, section, field] => (vault, item, Some(section), field),
