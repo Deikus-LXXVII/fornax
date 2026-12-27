@@ -16,7 +16,7 @@ use crate::updater;
 use crate::util::{iso_utc, now_ts, which};
 use crate::waiter::ensure_runtime_request_valid;
 use crate::wake::{
-    open_url_in_browser, run_t3_login_with, KeychainT3LoginStore, NotifyThread, T3LoginState,
+    open_url_in_browser, run_t3_login_with, StoredT3LoginStore, NotifyThread, T3LoginState,
     T3LoginStore, T3McpWaker, ThreadWaker, DEFAULT_T3_ORIGIN, T3_LOGIN_TIMEOUT,
 };
 use serde_json::{json, Value};
@@ -495,7 +495,7 @@ fn relay_command(args: &Args, cfg: &Config) -> Result<i32, i32> {
 
 fn t3_login_command(args: &Args) -> Result<i32, i32> {
     let origin = args.value(&["--origin"]).unwrap_or_else(|| DEFAULT_T3_ORIGIN.to_string());
-    let store = KeychainT3LoginStore::new();
+    let store = StoredT3LoginStore::new();
     match run_t3_login_with(&origin, &store, T3_LOGIN_TIMEOUT, now_ts(), &open_url_in_browser) {
         Ok(outcome) => {
             print_json(&json!({
@@ -512,7 +512,7 @@ fn t3_login_command(args: &Args) -> Result<i32, i32> {
 }
 
 fn t3_status_command() -> Result<i32, i32> {
-    let store = KeychainT3LoginStore::new();
+    let store = StoredT3LoginStore::new();
     let login = store.load();
     let state = T3LoginState::from_login(login.as_ref(), now_ts());
     print_json(&state.status_json());
@@ -524,7 +524,7 @@ fn t3_ping_command(args: &Args) -> Result<i32, i32> {
         return Err(usage_error("t3-ping requires <thread>"));
     };
     let thread = NotifyThread::parse(raw_thread).map_err(|message| usage_error(&message))?;
-    let store = Arc::new(KeychainT3LoginStore::new());
+    let store = Arc::new(StoredT3LoginStore::new());
     let waker = T3McpWaker::new(store);
     match waker.wake(&thread, "[fornax] ping: test wake-up from fornax t3-ping") {
         Ok(delivery) => {

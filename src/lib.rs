@@ -27,6 +27,7 @@ pub mod relay_helper;
 pub mod relay_server;
 pub mod runtime;
 pub mod scrub;
+pub mod secrets;
 pub mod server;
 pub mod store;
 pub mod telemetry;

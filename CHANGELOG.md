@@ -9,6 +9,10 @@
 - `fornax_wait_gpu` accepts optional `launch` (`fornax_launch_job` arguments without `session` and `preflight`) when `async_wait=true`. Validation runs before issuing `confirm_token`, and `launch` is bound into `request_hash`. On allocation (new or reused session), the daemon installs the relay helper and token for an already-staged `artifacts.relay_job_id` without pulling Drive again (preserving `shared_prefixes`), launches the job with the wait's `preflight` and `notify_thread`, and includes `job_id` or `launch_error` in `gpu_allocated`. Failed queued launches leave the 7-minute safety net armed on new sessions.
 - Removed `WebhookNotifier`, `NullNotifier`, `Notifier`, `resolve_webhook_url`, `WEBHOOK_KEYCHAIN_SERVICE`, `FORNAX_WEBHOOK_URL`, and `webhook_notified_*` job columns/methods (`mark_job_webhook` renamed to `mark_job_notified` writing `notified_event` and `notified_at`).
 
+### 1Password
+
+- Tokens can be 1Password references (`op://vault/item/field`), set in the environment or in `~/.config/fornax/secrets.env`. See "1Password" in the README. `FORNAX_T3_LOGIN` does the same for the T3 login item, which `fornax t3-login` then writes to 1Password.
+
 ### Fixes
 
 - `colab new` now gets 300 seconds instead of 120. A slow L4 or G4 allocation could outlive the old limit: Fornax killed the CLI before it saved the session name, which left an unnamed (`?`) assignment that billed CU and blocked other waits until Colab's idle reaper removed it.

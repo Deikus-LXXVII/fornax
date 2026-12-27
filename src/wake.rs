@@ -1,7 +1,8 @@
 use crate::config::T3_LOGIN_KEYCHAIN_SERVICE;
 use crate::http::constant_time_eq;
 use crate::scrub::scrub_secrets;
-use crate::util::{iso_utc, keychain_secret, now_ts, random_hex, run_process, truncate_chars};
+use crate::secrets::{self, configured_reference};
+use crate::util::{iso_utc, now_ts, random_hex, run_process, truncate_chars};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -23,6 +24,7 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const KEYCHAIN_HIT_TTL: Duration = Duration::from_secs(60);
 const KEYCHAIN_MISS_TTL: Duration = Duration::from_secs(5);
 const KEYCHAIN_SECURITY_TIMEOUT: Duration = Duration::from_secs(5);
+const ONEPASSWORD_TIMEOUT: Duration = Duration::from_secs(10);
 const KEYCHAIN_REFRESH_WAIT: Duration = Duration::from_secs(10);
 const KEYCHAIN_REFRESH_READS: u32 = 3;
 const MAX_THREAD_ID_LEN: usize = 200;
@@ -221,7 +223,7 @@ struct KeychainCacheState {
 }
 
 struct RefreshGuard<'a> {
-    store: &'a KeychainT3LoginStore,
+    store: &'a StoredT3LoginStore,
     finished: bool,
 }
 
@@ -234,42 +236,114 @@ impl Drop for RefreshGuard<'_> {
     }
 }
 
+fn succeeded(output: &crate::util::RunOutput) -> bool {
+    !output.spawn_failed && !output.timed_out && output.code == Some(0)
+}
+
 type SecurityRunner = Arc<dyn Fn(&[String], Option<&str>, Duration) -> crate::util::RunOutput + Send + Sync>;
 
-pub struct KeychainT3LoginStore {
-    service: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginItem {
+    Keychain { service: String },
+    OnePassword { reference: String },
+}
+
+impl LoginItem {
+    fn configured() -> Self {
+        match configured_reference("FORNAX_T3_LOGIN") {
+            Some(reference) => LoginItem::OnePassword { reference },
+            None => LoginItem::Keychain { service: T3_LOGIN_KEYCHAIN_SERVICE.to_string() },
+        }
+    }
+
+    fn program(&self) -> String {
+        match self {
+            LoginItem::Keychain { .. } => "security".to_string(),
+            LoginItem::OnePassword { .. } => secrets::op_binary(),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            LoginItem::Keychain { .. } => "Keychain",
+            LoginItem::OnePassword { .. } => "1Password",
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        match self {
+            LoginItem::Keychain { .. } => KEYCHAIN_SECURITY_TIMEOUT,
+            LoginItem::OnePassword { .. } => ONEPASSWORD_TIMEOUT,
+        }
+    }
+
+    fn read_arguments(&self) -> Vec<String> {
+        match self {
+            LoginItem::Keychain { service } => {
+                vec!["find-generic-password".to_string(), "-s".to_string(), service.clone(), "-w".to_string()]
+            }
+            LoginItem::OnePassword { reference } => secrets::read_arguments(reference),
+        }
+    }
+
+    fn cache_ttl(&self, login: Option<&T3Login>) -> Duration {
+        match self {
+            LoginItem::Keychain { .. } if login.is_some() => KEYCHAIN_HIT_TTL,
+            LoginItem::Keychain { .. } => KEYCHAIN_MISS_TTL,
+            LoginItem::OnePassword { .. } if login.is_some_and(|held| held.expires_at > now_ts()) => secrets::HIT_TTL,
+            LoginItem::OnePassword { .. } => secrets::MISS_TTL,
+        }
+    }
+}
+
+fn replace_item_field(item_json: &str, field: &str, value: &str) -> Option<String> {
+    let mut item: Value = serde_json::from_str(item_json).ok()?;
+    let target = item
+        .get_mut("fields")?
+        .as_array_mut()?
+        .iter_mut()
+        .find(|candidate| candidate["id"] == field || candidate["label"] == field)?;
+    target["value"] = json!(value);
+    Some(item.to_string())
+}
+
+pub struct StoredT3LoginStore {
+    item: LoginItem,
     cache: Mutex<KeychainCacheState>,
     refreshed: Condvar,
     runner: SecurityRunner,
 }
 
-impl KeychainT3LoginStore {
+impl StoredT3LoginStore {
     pub fn new() -> Self {
-        KeychainT3LoginStore {
-            service: T3_LOGIN_KEYCHAIN_SERVICE.to_string(),
+        let item = LoginItem::configured();
+        let program = item.program();
+        StoredT3LoginStore {
+            item,
             cache: Mutex::new(KeychainCacheState::default()),
             refreshed: Condvar::new(),
-            runner: Arc::new(|args, stdin_text, timeout| run_process("security", args, stdin_text, timeout)),
+            runner: Arc::new(move |args, stdin_text, timeout| run_process(&program, args, stdin_text, timeout)),
         }
     }
 
     #[cfg(test)]
     fn with_runner(service: &str, runner: SecurityRunner) -> Self {
-        KeychainT3LoginStore {
-            service: service.to_string(),
+        StoredT3LoginStore::with_item_runner(LoginItem::Keychain { service: service.to_string() }, runner)
+    }
+
+    #[cfg(test)]
+    fn with_item_runner(item: LoginItem, runner: SecurityRunner) -> Self {
+        StoredT3LoginStore {
+            item,
             cache: Mutex::new(KeychainCacheState::default()),
             refreshed: Condvar::new(),
             runner,
         }
     }
 
-    fn read_uncached_with(runner: &SecurityRunner, service: &str) -> Option<T3Login> {
-        let output = runner(
-            &["find-generic-password".to_string(), "-s".to_string(), service.to_string(), "-w".to_string()],
-            None,
-            KEYCHAIN_SECURITY_TIMEOUT,
-        );
-        if output.spawn_failed || output.timed_out || output.code != Some(0) {
+    fn read_item(&self) -> Option<T3Login> {
+        let output = (self.runner)(&self.item.read_arguments(), None, self.item.timeout());
+        if !succeeded(&output) {
             return None;
         }
         let raw = output.stdout.trim();
@@ -289,10 +363,30 @@ impl KeychainT3LoginStore {
         self.cache_state().waiters
     }
 
-    pub fn read_uncached(service: &str) -> Option<T3Login> {
-        let raw = keychain_secret(service)?;
-        let parsed: Value = serde_json::from_str(&raw).ok()?;
-        T3Login::from_json(&parsed)
+    fn write_to_keychain(&self, service: &str, encoded: &str) -> bool {
+        let command = format!(
+            "add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {} -w {}\n",
+            Self::escape_security_arg(service),
+            Self::escape_security_arg(encoded)
+        );
+        let output = (self.runner)(&["-i".to_string()], Some(&command), self.item.timeout());
+        succeeded(&output) && !output.stderr.to_lowercase().contains("error")
+    }
+
+    fn write_to_onepassword(&self, reference: &str, encoded: &str) -> bool {
+        let path = reference.trim_start_matches(secrets::REFERENCE_PREFIX);
+        let [vault, item, field] = path.split('/').collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        let arguments = |action: &str| ["item", action, item, "--vault", vault, "--format", "json"].map(str::to_string);
+        let current = (self.runner)(&arguments("get"), None, self.item.timeout());
+        if !succeeded(&current) {
+            return false;
+        }
+        let Some(updated) = replace_item_field(&current.stdout, field, encoded) else {
+            return false;
+        };
+        succeeded(&(self.runner)(&arguments("edit"), Some(&updated), self.item.timeout()))
     }
 
     fn escape_security_arg(value: &str) -> String {
@@ -309,19 +403,19 @@ impl KeychainT3LoginStore {
     }
 }
 
-impl Default for KeychainT3LoginStore {
+impl Default for StoredT3LoginStore {
     fn default() -> Self {
-        KeychainT3LoginStore::new()
+        StoredT3LoginStore::new()
     }
 }
 
-impl T3LoginStore for KeychainT3LoginStore {
+impl T3LoginStore for StoredT3LoginStore {
     fn load(&self) -> Option<T3Login> {
         let wait_deadline = Instant::now() + KEYCHAIN_REFRESH_WAIT;
         let mut state = self.cache_state();
         loop {
             if let Some(cached) = state.entry.as_ref() {
-                let ttl = if cached.login.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
+                let ttl = self.item.cache_ttl(cached.login.as_ref());
                 if cached.fetched_at.elapsed() < ttl || state.refreshing {
                     return cached.login.clone();
                 }
@@ -347,7 +441,7 @@ impl T3LoginStore for KeychainT3LoginStore {
         let mut refresh_guard = RefreshGuard { store: self, finished: false };
         let mut reads = 0;
         let (mut state, resolved) = loop {
-            let read = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
+            let read = self.read_item();
             reads += 1;
             let mut state = self.cache_state();
             if state.mutations == mutations {
@@ -374,19 +468,17 @@ impl T3LoginStore for KeychainT3LoginStore {
             return Err("refusing to store T3 login containing control characters".to_string());
         }
         let encoded = login.to_json().to_string();
-        let command = format!(
-            "add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {} -w {}\n",
-            Self::escape_security_arg(&self.service),
-            Self::escape_security_arg(&encoded)
-        );
-        let output = (self.runner)(&["-i".to_string()], Some(&command), Duration::from_secs(5));
-        if output.spawn_failed || output.timed_out || output.code != Some(0) || output.stderr.to_lowercase().contains("error") {
-            return Err("failed to save T3 login to Keychain".to_string());
+        let written = match &self.item {
+            LoginItem::Keychain { service } => self.write_to_keychain(service, &encoded),
+            LoginItem::OnePassword { reference } => self.write_to_onepassword(reference, &encoded),
+        };
+        if !written {
+            return Err(format!("failed to save T3 login to {}", self.item.label()));
         }
-        let readback = KeychainT3LoginStore::read_uncached_with(&self.runner, &self.service);
+        let readback = self.read_item();
         if readback.as_ref() != Some(login) {
             self.invalidate();
-            return Err("failed to verify T3 login saved to Keychain".to_string());
+            return Err(format!("failed to verify T3 login saved to {}", self.item.label()));
         }
         let mut state = self.cache_state();
         state.mutations = state.mutations.wrapping_add(1);
@@ -1216,7 +1308,70 @@ mod tests {
 
     #[test]
     fn security_arg_escaping_handles_quotes_and_backslashes() {
-        assert_eq!(KeychainT3LoginStore::escape_security_arg(r#"{"a":"b\c"}"#), r#""{\"a\":\"b\\c\"}""#);
+        assert_eq!(StoredT3LoginStore::escape_security_arg(r#"{"a":"b\c"}"#), r#""{\"a\":\"b\\c\"}""#);
+    }
+
+    fn onepassword_store(
+        edited: Arc<Mutex<Option<Value>>>,
+        accept_edit: bool,
+    ) -> StoredT3LoginStore {
+        StoredT3LoginStore::with_item_runner(
+            LoginItem::OnePassword { reference: "op://vault/login/credential".to_string() },
+            Arc::new(move |args, stdin, _timeout| {
+                let stdout = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                    ["item", "get", "login", "--vault", "vault", "--format", "json"] => {
+                        json!({"title": "login", "fields": [{"id": "username", "value": "kept"}, {"id": "credential", "value": "old"}]}).to_string()
+                    }
+                    ["item", "edit", "login", "--vault", "vault", "--format", "json"] if accept_edit => {
+                        *edited.lock().unwrap() = serde_json::from_str(stdin.unwrap()).ok();
+                        String::new()
+                    }
+                    ["read", "--no-newline", "op://vault/login/credential"] => edited
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|item| item["fields"][1]["value"].as_str().unwrap().to_string())
+                        .unwrap_or_default(),
+                    _ => return crate::util::RunOutput { code: Some(1), ..Default::default() },
+                };
+                crate::util::RunOutput { code: Some(0), stdout, ..Default::default() }
+            }),
+        )
+    }
+
+    fn login_expiring_at(expires_at: f64) -> T3Login {
+        T3Login {
+            origin: DEFAULT_T3_ORIGIN.to_string(),
+            client_id: "c1".to_string(),
+            access_token: "tok-onepassword".to_string(),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn onepassword_save_replaces_only_the_login_field_and_loads_it_back() {
+        let login = login_expiring_at(2_000_000_000.0);
+        let edited = Arc::new(Mutex::new(None));
+        let store = onepassword_store(edited.clone(), true);
+        assert_eq!(store.load(), None);
+        store.save(&login).unwrap();
+        assert_eq!(store.load(), Some(login));
+        assert_eq!(edited.lock().unwrap().as_ref().unwrap()["fields"][0]["value"], "kept");
+    }
+
+    #[test]
+    fn onepassword_save_reports_a_refused_edit() {
+        let store = onepassword_store(Arc::new(Mutex::new(None)), false);
+        let message = store.save(&login_expiring_at(2_000_000_000.0)).unwrap_err();
+        assert!(message.contains("1Password"), "{message}");
+    }
+
+    #[test]
+    fn onepassword_rereads_an_expired_login_sooner_than_a_valid_one() {
+        let item = LoginItem::OnePassword { reference: "op://vault/login/credential".to_string() };
+        assert_eq!(item.cache_ttl(Some(&login_expiring_at(now_ts() + 60.0))), secrets::HIT_TTL);
+        assert_eq!(item.cache_ttl(Some(&login_expiring_at(now_ts() - 60.0))), secrets::MISS_TTL);
+        assert_eq!(item.cache_ttl(None), secrets::MISS_TTL);
     }
 
     #[test]
@@ -1232,7 +1387,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let readback_reader = readback_payload.clone();
         let calls_writer = calls.clone();
-        let store = KeychainT3LoginStore::with_runner(
+        let store = StoredT3LoginStore::with_runner(
             "test-fornax-t3-mcp",
             Arc::new(move |args, _stdin, _timeout| {
                 calls_writer.lock().unwrap().push(args.to_vec());
@@ -1259,7 +1414,7 @@ mod tests {
         assert_eq!(store.load(), Some(login));
     }
 
-    fn wait_for_refresh_waiters(store: &KeychainT3LoginStore, expected: usize) {
+    fn wait_for_refresh_waiters(store: &StoredT3LoginStore, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while store.refresh_waiters() < expected {
             assert!(Instant::now() < deadline, "loader never waited for the refresh");
@@ -1281,7 +1436,7 @@ mod tests {
         let release_rx = Arc::new(Mutex::new(release_rx));
         let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls_for_runner = call_count.clone();
-        let store = Arc::new(KeychainT3LoginStore::with_runner(
+        let store = Arc::new(StoredT3LoginStore::with_runner(
             "test-fornax-lock",
             Arc::new(move |_args, _stdin, _timeout| {
                 let n = calls_for_runner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1334,7 +1489,7 @@ mod tests {
         service: &str,
         first_read: &T3Login,
         later_reads: &T3Login,
-    ) -> (Arc<KeychainT3LoginStore>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (Arc<StoredT3LoginStore>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, Arc<std::sync::atomic::AtomicUsize>) {
         let first_encoded = first_read.to_json().to_string();
         let later_encoded = later_reads.to_json().to_string();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -1342,7 +1497,7 @@ mod tests {
         let release_rx = Arc::new(Mutex::new(release_rx));
         let find_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finds_for_runner = find_calls.clone();
-        let store = Arc::new(KeychainT3LoginStore::with_runner(
+        let store = Arc::new(StoredT3LoginStore::with_runner(
             service,
             Arc::new(move |args, _stdin, _timeout| {
                 if args.first().map(String::as_str) == Some("-i") {
@@ -1394,10 +1549,10 @@ mod tests {
         };
         let encoded = login.to_json().to_string();
         let find_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let store_slot: Arc<Mutex<Option<std::sync::Weak<KeychainT3LoginStore>>>> = Arc::new(Mutex::new(None));
+        let store_slot: Arc<Mutex<Option<std::sync::Weak<StoredT3LoginStore>>>> = Arc::new(Mutex::new(None));
         let runner_calls = find_calls.clone();
         let runner_slot = store_slot.clone();
-        let store = Arc::new(KeychainT3LoginStore::with_runner(
+        let store = Arc::new(StoredT3LoginStore::with_runner(
             "test-fornax-endless-invalidate",
             Arc::new(move |_args, _stdin, _timeout| {
                 let calls = runner_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1417,9 +1572,9 @@ mod tests {
         assert!(!store.cache_state().refreshing);
     }
 
-    fn keychain_store_holding(service: &str, item: Option<&T3Login>) -> Arc<KeychainT3LoginStore> {
+    fn keychain_store_holding(service: &str, item: Option<&T3Login>) -> Arc<StoredT3LoginStore> {
         let encoded = item.map(|login| login.to_json().to_string());
-        Arc::new(KeychainT3LoginStore::with_runner(
+        Arc::new(StoredT3LoginStore::with_runner(
             service,
             Arc::new(move |args, _stdin, _timeout| {
                 if args.first().map(String::as_str) == Some("-i") {
@@ -1433,7 +1588,7 @@ mod tests {
         ))
     }
 
-    fn start_waiter_on_unfinished_refresh(store: &Arc<KeychainT3LoginStore>) -> thread::JoinHandle<Option<T3Login>> {
+    fn start_waiter_on_unfinished_refresh(store: &Arc<StoredT3LoginStore>) -> thread::JoinHandle<Option<T3Login>> {
         store.cache_state().refreshing = true;
         let waiter_store = store.clone();
         let waiter = thread::spawn(move || waiter_store.load());
@@ -1441,12 +1596,12 @@ mod tests {
         waiter
     }
 
-    fn record_refresh_result_keeping_waiters_asleep(store: &KeychainT3LoginStore, login: &T3Login) {
+    fn record_refresh_result_keeping_waiters_asleep(store: &StoredT3LoginStore, login: &T3Login) {
         let mut state = store.cache_state();
         state.entry = Some(CachedT3Login { fetched_at: Instant::now(), login: Some(login.clone()) });
     }
 
-    fn wake_refresh_waiters(store: &KeychainT3LoginStore) {
+    fn wake_refresh_waiters(store: &StoredT3LoginStore) {
         store.cache_state().refreshing = false;
         store.refreshed.notify_all();
     }

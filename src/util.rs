@@ -106,6 +106,13 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn expand_home(raw: &str) -> PathBuf {
+    match raw.strip_prefix("~/") {
+        Some(rest) => home_dir().join(rest),
+        None => PathBuf::from(raw),
+    }
+}
+
 pub fn keychain_secret(service: &str) -> Option<String> {
     let output = run_process(
         "security",

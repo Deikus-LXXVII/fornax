@@ -1,8 +1,9 @@
-use crate::config::{default_data_dir, expand_home};
+use crate::config::default_data_dir;
+use crate::secrets::configured_secret;
 use crate::http::{constant_time_eq, percent_decode, write_response, LOOPBACK_HOSTS, MAX_BODY_BYTES, MAX_HEADER_BYTES};
 use crate::relay_contract::{validate_drive_path, validate_job_id, validate_relpath, MAX_TTL_SEC, MIN_TTL_SEC};
 use crate::scrub::scrub_colab_output;
-use crate::util::{ensure_private_dir, now_ts, run_process, truncate_chars, which};
+use crate::util::{ensure_private_dir, expand_home, now_ts, run_process, truncate_chars, which};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -92,7 +93,7 @@ impl RelayServerConfig {
                 .collect();
         }
         config.admin_port = env_number("FORNAX_RELAY_ADMIN_PORT", config.admin_port);
-        config.admin_token = env_text("FORNAX_RELAY_ADMIN_TOKEN").unwrap_or_default();
+        config.admin_token = configured_secret("FORNAX_RELAY_ADMIN_TOKEN").unwrap_or_default();
         config.max_file_bytes = env_number("FORNAX_RELAY_MAX_FILE_BYTES", config.max_file_bytes);
         config.min_free_gb = env_number("FORNAX_RELAY_MIN_FREE_GB", config.min_free_gb);
         config.retention_sec = env_number("FORNAX_RELAY_RETENTION_SEC", config.retention_sec);

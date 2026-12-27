@@ -4,6 +4,7 @@ use crate::http::LOOPBACK_HOSTS;
 use crate::ipc;
 use crate::runtime::build_engine;
 use crate::server::{serve_connection, Origin, ServerContext};
+use crate::secrets::configured_secret;
 use crate::util::{iso_utc, keychain_secret, now_ts};
 use std::fs;
 use std::io::Write;
@@ -53,9 +54,8 @@ fn env_flag(name: &str) -> bool {
 }
 
 pub fn resolve_auth_token() -> String {
-    if let Some(token) = std::env::var("FORNAX_TOKEN").ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
-    {
-        return token;
+    if let Some(configured) = configured_secret("FORNAX_TOKEN") {
+        return configured;
     }
     if env_flag("FORNAX_USE_KEYCHAIN") {
         let service = std::env::var("FORNAX_KEYCHAIN_SERVICE")

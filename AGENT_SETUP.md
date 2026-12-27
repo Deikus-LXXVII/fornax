@@ -42,4 +42,4 @@ Expected: 10 tools (`fornax_capabilities`, `fornax_overview`, `fornax_usage`, `f
    - `upload` small code and config files from the local machine with `local_files`.
    - In the job command run `python3 /content/fornax_transfer.py pull /content/data` before training and `python3 /content/fornax_transfer.py push /content/out` after it.
    - `sync_drive` with `drive_dest` copies results to Drive and verifies them. Add `cleanup: true` to delete the job after a verified sync.
-   - Set `FORNAX_RELAY_ADMIN_URL`, `FORNAX_RELAY_PUBLIC_URL`, and `FORNAX_RELAY_ADMIN_TOKEN` (or Keychain service `fornax-relay-admin`) where the daemon runs. Run `fornax relay health` to check the connection.
+   - Set `FORNAX_RELAY_ADMIN_URL`, `FORNAX_RELAY_PUBLIC_URL`, and `FORNAX_RELAY_ADMIN_TOKEN` (a 1Password reference such as `op://vault/item/credential` works, see "1Password" in the README) where the daemon runs. Run `fornax relay health` to check the connection.

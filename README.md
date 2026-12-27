@@ -64,6 +64,23 @@ fornax serve
 | `FORNAX_DEADMAN_SEC` | In-VM dead-man's switch heartbeat limit (default 2700, minimum 300) |
 | `FORNAX_COLAB_BIN` | Path to the `colab` CLI |
 
+### 1Password
+
+`FORNAX_TOKEN`, `FORNAX_RELAY_ADMIN_TOKEN`, and `FORNAX_T3_LOGIN` accept a 1Password secret reference (`op://vault/item/field`) instead of the secret itself. The reference can also live in `~/.config/fornax/secrets.env`, which the daemon, the CLI, and the MCP server all read:
+
+```bash
+FORNAX_TOKEN=op://Private/fornax/credential
+FORNAX_RELAY_ADMIN_TOKEN=op://Private/fornax-relay/credential
+FORNAX_T3_LOGIN=op://Private/fornax-t3/credential
+FORNAX_OP_BIN=op
+```
+
+- An environment variable wins over the file. The file accepts only `op://` references; a plain value there is ignored with a warning, so no secret is stored in it.
+- `FORNAX_OP_BIN` names the `op` binary or a wrapper that signs in with a service account (default `op`). `FORNAX_SECRETS_FILE` moves the file.
+- A value is cached in memory for 1 hour and a failed read for 5 minutes, because 1Password limits service account requests per day. A rotated token is picked up after at most 1 hour or a restart.
+- When a reference is set and cannot be read, the macOS Keychain is not used as a fallback. Without a reference the Keychain lookup works as before.
+- `FORNAX_T3_LOGIN` moves the T3 login item to 1Password. `fornax t3-login` then updates that field in the existing item, so the service account needs write access. A daemon that holds an expired login sees the new one within 5 minutes.
+
 ### T3 thread wake-up
 
 Fornax delivers events from the `agent_notifications` SQLite outbox on a single daemon sender thread through T3's MCP tool `t3_thread_send(mode:"auto")`. A running turn is steered and an idle thread starts a turn. Agents should keep working or end their turn after queueing a wait or launching a job, and never sleep on a timer.

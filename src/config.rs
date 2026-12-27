@@ -1,4 +1,5 @@
-use crate::util::{home_dir, keychain_secret, which};
+use crate::secrets::{configured_secret, is_reference};
+use crate::util::{expand_home, home_dir, keychain_secret, which};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -65,13 +66,6 @@ pub fn default_data_dir() -> PathBuf {
     base.join("fornax")
 }
 
-pub fn expand_home(raw: &str) -> PathBuf {
-    match raw.strip_prefix("~/") {
-        Some(rest) => home_dir().join(rest),
-        None => PathBuf::from(raw),
-    }
-}
-
 impl Config {
     pub fn from_env() -> Config {
         Config {
@@ -83,7 +77,9 @@ impl Config {
                 .unwrap_or(DEFAULT_PORT),
             relay_admin_url: env_trimmed("FORNAX_RELAY_ADMIN_URL").unwrap_or_default(),
             relay_public_url: env_trimmed("FORNAX_RELAY_PUBLIC_URL").unwrap_or_default(),
-            relay_admin_token: env_trimmed("FORNAX_RELAY_ADMIN_TOKEN").unwrap_or_default(),
+            relay_admin_token: env_trimmed("FORNAX_RELAY_ADMIN_TOKEN")
+                .filter(|value| !is_reference(value))
+                .unwrap_or_default(),
         }
     }
 
@@ -102,6 +98,9 @@ impl Config {
     pub fn resolve_relay_admin_token(&self) -> String {
         if !self.relay_admin_token.is_empty() {
             return self.relay_admin_token.clone();
+        }
+        if let Some(configured) = configured_secret("FORNAX_RELAY_ADMIN_TOKEN") {
+            return configured;
         }
         let mut cache = RELAY_ADMIN_SECRET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cached) = cache.as_ref() {
