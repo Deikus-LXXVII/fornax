@@ -1,4 +1,4 @@
-use crate::secrets::{configured_secret, is_reference};
+use crate::secrets::{configured_secret_or, is_reference};
 use crate::util::{expand_home, home_dir, keychain_secret, which};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -66,6 +66,19 @@ pub fn default_data_dir() -> PathBuf {
     base.join("fornax")
 }
 
+fn relay_admin_token_from_keychain() -> String {
+    let mut cache = RELAY_ADMIN_SECRET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.as_ref() {
+        let ttl = if cached.value.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
+        if cached.fetched_at.elapsed() < ttl {
+            return cached.value.clone().unwrap_or_default();
+        }
+    }
+    let value = keychain_secret(RELAY_ADMIN_KEYCHAIN_SERVICE);
+    *cache = Some(CachedSecret { fetched_at: Instant::now(), value: value.clone() });
+    value.unwrap_or_default()
+}
+
 impl Config {
     pub fn from_env() -> Config {
         Config {
@@ -99,19 +112,7 @@ impl Config {
         if !self.relay_admin_token.is_empty() {
             return self.relay_admin_token.clone();
         }
-        if let Some(configured) = configured_secret("FORNAX_RELAY_ADMIN_TOKEN") {
-            return configured;
-        }
-        let mut cache = RELAY_ADMIN_SECRET_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.as_ref() {
-            let ttl = if cached.value.is_some() { KEYCHAIN_HIT_TTL } else { KEYCHAIN_MISS_TTL };
-            if cached.fetched_at.elapsed() < ttl {
-                return cached.value.clone().unwrap_or_default();
-            }
-        }
-        let value = keychain_secret(RELAY_ADMIN_KEYCHAIN_SERVICE);
-        *cache = Some(CachedSecret { fetched_at: Instant::now(), value: value.clone() });
-        value.unwrap_or_default()
+        configured_secret_or("FORNAX_RELAY_ADMIN_TOKEN", relay_admin_token_from_keychain)
     }
 
     pub fn db_path(&self) -> PathBuf {

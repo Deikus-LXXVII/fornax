@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::util::{expand_home, home_dir, run_process};
@@ -14,6 +14,7 @@ const OP_BINARY_VARIABLE: &str = "FORNAX_OP_BIN";
 
 struct CachedRead {
     fetched_at: Instant,
+    fresh: bool,
     value: Option<String>,
 }
 
@@ -44,9 +45,9 @@ fn secrets_file() -> PathBuf {
 fn setting_in(text: &str, name: &str) -> Option<String> {
     text.lines()
         .filter_map(|line| line.trim().split_once('='))
-        .find(|(key, _)| key.trim() == name)
+        .filter(|(key, _)| key.trim() == name)
         .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_string())
-        .filter(|value| !value.is_empty())
+        .rfind(|value| !value.is_empty())
 }
 
 fn file_setting(name: &str) -> Option<String> {
@@ -72,44 +73,63 @@ fn read_reference(reference: &str) -> Option<String> {
     Some(output.stdout.trim().to_string()).filter(|secret| !secret.is_empty())
 }
 
+fn cached_reads() -> MutexGuard<'static, HashMap<String, CachedRead>> {
+    READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn read_cached(reference: &str) -> Option<String> {
-    let mut reads = READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(cached) = reads.get(reference) {
-        let ttl = if cached.value.is_some() { HIT_TTL } else { MISS_TTL };
+    if let Some(cached) = cached_reads().get(reference) {
+        let ttl = if cached.fresh { HIT_TTL } else { MISS_TTL };
         if cached.fetched_at.elapsed() < ttl {
             return cached.value.clone();
         }
     }
-    let value = read_reference(reference);
-    if value.is_none() {
+    let read = read_reference(reference);
+    let fresh = read.is_some();
+    if !fresh {
         eprintln!("1Password could not read {reference}; the next try is in {} seconds", MISS_TTL.as_secs());
     }
-    reads.insert(reference.to_string(), CachedRead { fetched_at: Instant::now(), value: value.clone() });
+    let mut reads = cached_reads();
+    let value = read.or_else(|| reads.get(reference).and_then(|cached| cached.value.clone()));
+    reads.insert(reference.to_string(), CachedRead { fetched_at: Instant::now(), fresh, value: value.clone() });
     value
 }
 
-pub fn resolve_value(value: &str) -> String {
-    if is_reference(value) {
-        read_cached(value).unwrap_or_default()
-    } else {
-        value.to_string()
+pub fn resolve_value(value: &str) -> Result<String, String> {
+    if !is_reference(value) {
+        return Ok(value.to_string());
     }
+    read_cached(value).ok_or_else(|| format!("1Password could not read {value}"))
 }
 
 pub fn configured_reference(name: &str) -> Option<String> {
-    environment_setting(name).or_else(|| file_setting(name)).filter(|value| is_reference(value))
+    let value = environment_setting(name).or_else(|| file_setting(name))?;
+    if is_reference(&value) {
+        return Some(value);
+    }
+    eprintln!("{name} is set but is not an {REFERENCE_PREFIX} reference");
+    Some(String::new())
 }
 
-pub fn configured_secret(name: &str) -> Option<String> {
+pub fn configured_secret(name: &str) -> Result<Option<String>, String> {
     if let Some(value) = environment_setting(name) {
-        return Some(resolve_value(&value));
+        return resolve_value(&value).map(Some);
     }
-    let value = file_setting(name)?;
-    if !is_reference(&value) {
-        eprintln!("{name} in {} is not an {REFERENCE_PREFIX} reference and is ignored", secrets_file().display());
-        return Some(String::new());
+    match file_setting(name) {
+        None => Ok(None),
+        Some(value) if is_reference(&value) => resolve_value(&value).map(Some),
+        Some(_) => Err(format!("{name} in {} is not an {REFERENCE_PREFIX} reference", secrets_file().display())),
     }
-    Some(resolve_value(&value))
+}
+
+pub fn configured_secret_or(name: &str, fallback: impl FnOnce() -> String) -> String {
+    match configured_secret(name) {
+        Ok(configured) => configured.unwrap_or_else(fallback),
+        Err(message) => {
+            eprintln!("{message}");
+            String::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,12 +140,13 @@ mod tests {
     fn settings_file_lines_are_matched_by_exact_name() {
         let text = "OTHER_NAME=op://v/other/f\n NAME = \"op://v/item/f\" \nEMPTY=\n";
         assert_eq!(setting_in(text, "NAME").as_deref(), Some("op://v/item/f"));
+        assert_eq!(setting_in("NAME=\nNAME=first\nNAME=last\nNAME=\n", "NAME").as_deref(), Some("last"));
         assert_eq!(setting_in(text, "EMPTY"), None);
         assert_eq!(setting_in(text, "AME"), None);
     }
 
     #[test]
     fn plain_values_are_never_sent_to_the_onepassword_command() {
-        assert_eq!(resolve_value("plain"), "plain");
+        assert_eq!(resolve_value("plain").as_deref(), Ok("plain"));
     }
 }

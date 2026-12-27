@@ -217,6 +217,7 @@ struct CachedT3Login {
 #[derive(Default)]
 struct KeychainCacheState {
     entry: Option<CachedT3Login>,
+    refused: Option<T3Login>,
     mutations: u64,
     refreshing: bool,
     waiters: usize,
@@ -296,13 +297,16 @@ impl LoginItem {
     }
 }
 
-fn replace_item_field(item_json: &str, field: &str, value: &str) -> Option<String> {
+fn replace_item_field(item_json: &str, section: Option<&str>, field: &str, value: &str) -> Option<String> {
     let mut item: Value = serde_json::from_str(item_json).ok()?;
     let target = item
         .get_mut("fields")?
         .as_array_mut()?
         .iter_mut()
-        .find(|candidate| candidate["id"] == field || candidate["label"] == field)?;
+        .find(|candidate| {
+            let names_match = |part: &Value, name: &str| part["id"] == name || part["label"] == name;
+            names_match(candidate, field) && section.is_none_or(|name| names_match(&candidate["section"], name))
+        })?;
     target["value"] = json!(value);
     Some(item.to_string())
 }
@@ -374,16 +378,19 @@ impl StoredT3LoginStore {
     }
 
     fn write_to_onepassword(&self, reference: &str, encoded: &str) -> bool {
-        let path = reference.trim_start_matches(secrets::REFERENCE_PREFIX);
-        let [vault, item, field] = path.split('/').collect::<Vec<_>>()[..] else {
-            return false;
+        let segments: Vec<&str> =
+            reference.strip_prefix(secrets::REFERENCE_PREFIX).unwrap_or_default().split('/').collect();
+        let (vault, item, section, field) = match segments[..] {
+            [vault, item, field] => (vault, item, None, field),
+            [vault, item, section, field] => (vault, item, Some(section), field),
+            _ => return false,
         };
         let arguments = |action: &str| ["item", action, item, "--vault", vault, "--format", "json"].map(str::to_string);
         let current = (self.runner)(&arguments("get"), None, self.item.timeout());
         if !succeeded(&current) {
             return false;
         }
-        let Some(updated) = replace_item_field(&current.stdout, field, encoded) else {
+        let Some(updated) = replace_item_field(&current.stdout, section, field, encoded) else {
             return false;
         };
         succeeded(&(self.runner)(&arguments("edit"), Some(&updated), self.item.timeout()))
@@ -415,7 +422,8 @@ impl T3LoginStore for StoredT3LoginStore {
         let mut state = self.cache_state();
         loop {
             if let Some(cached) = state.entry.as_ref() {
-                let ttl = self.item.cache_ttl(cached.login.as_ref());
+                let accepted = cached.login.as_ref().filter(|login| state.refused.as_ref() != Some(*login));
+                let ttl = self.item.cache_ttl(accepted);
                 if cached.fetched_at.elapsed() < ttl || state.refreshing {
                     return cached.login.clone();
                 }
@@ -489,7 +497,9 @@ impl T3LoginStore for StoredT3LoginStore {
     fn invalidate(&self) {
         let mut state = self.cache_state();
         state.mutations = state.mutations.wrapping_add(1);
-        state.entry = None;
+        if let Some(login) = state.entry.take().and_then(|cached| cached.login) {
+            state.refused = Some(login);
+        }
     }
 }
 
@@ -1357,6 +1367,46 @@ mod tests {
         store.save(&login).unwrap();
         assert_eq!(store.load(), Some(login));
         assert_eq!(edited.lock().unwrap().as_ref().unwrap()["fields"][0]["value"], "kept");
+    }
+
+    #[test]
+    fn onepassword_section_reference_updates_the_field_of_that_section() {
+        let item = json!({"fields": [
+            {"id": "f1", "label": "credential", "section": {"id": "s1", "label": "old"}, "value": "a"},
+            {"id": "f2", "label": "credential", "section": {"id": "s2", "label": "t3"}, "value": "b"},
+        ]});
+        let updated: Value =
+            serde_json::from_str(&replace_item_field(&item.to_string(), Some("t3"), "credential", "new").unwrap()).unwrap();
+        assert_eq!(updated["fields"][0]["value"], "a");
+        assert_eq!(updated["fields"][1]["value"], "new");
+        assert!(replace_item_field(&item.to_string(), Some("absent"), "credential", "new").is_none());
+    }
+
+    #[test]
+    fn onepassword_login_refused_by_t3_is_read_again_after_the_short_ttl() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let encoded = login_expiring_at(4_000_000_000.0).to_json().to_string();
+        let store = StoredT3LoginStore::with_item_runner(
+            LoginItem::OnePassword { reference: "op://vault/login/credential".to_string() },
+            Arc::new(move |_args, _stdin, _timeout| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::util::RunOutput { code: Some(0), stdout: encoded.clone(), ..Default::default() }
+            }),
+        );
+        let age_cache = |store: &StoredT3LoginStore| {
+            let aged = Instant::now().checked_sub(secrets::MISS_TTL + Duration::from_secs(1)).unwrap();
+            store.cache_state().entry.as_mut().unwrap().fetched_at = aged;
+        };
+        store.load();
+        age_cache(&store);
+        store.load();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        store.invalidate();
+        store.load();
+        age_cache(&store);
+        store.load();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]

@@ -53,18 +53,18 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn resolve_auth_token() -> String {
-    if let Some(configured) = configured_secret("FORNAX_TOKEN") {
-        return configured;
+pub fn resolve_auth_token() -> Result<String, String> {
+    if let Some(configured) = configured_secret("FORNAX_TOKEN")? {
+        return Ok(configured);
     }
     if env_flag("FORNAX_USE_KEYCHAIN") {
         let service = std::env::var("FORNAX_KEYCHAIN_SERVICE")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_KEYCHAIN_SERVICE.to_string());
-        return keychain_secret(&service).unwrap_or_default();
+        return Ok(keychain_secret(&service).unwrap_or_default());
     }
-    String::new()
+    Ok(String::new())
 }
 
 pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, String> {
@@ -207,7 +207,8 @@ fn notification_loop(engine: Arc<Engine>, stop: Arc<AtomicBool>, log: Arc<Daemon
 }
 
 pub fn run_daemon(cfg: Config) -> Result<(), String> {
-    let auth_token = resolve_auth_token();
+    let auth_token = resolve_auth_token()
+        .map_err(|message| format!("Refusing to start without the configured FORNAX_TOKEN: {message}"))?;
     let hosts: Vec<String> = cfg
         .bind_host
         .split(',')

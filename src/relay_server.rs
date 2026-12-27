@@ -78,7 +78,7 @@ impl RelayServerConfig {
         }
     }
 
-    pub fn from_env() -> RelayServerConfig {
+    pub fn from_env() -> Result<RelayServerConfig, String> {
         let data_dir = env_text("FORNAX_RELAY_DATA_DIR")
             .map(|raw| expand_home(&raw))
             .unwrap_or_else(|| default_data_dir().join("relay"));
@@ -93,14 +93,16 @@ impl RelayServerConfig {
                 .collect();
         }
         config.admin_port = env_number("FORNAX_RELAY_ADMIN_PORT", config.admin_port);
-        config.admin_token = configured_secret("FORNAX_RELAY_ADMIN_TOKEN").unwrap_or_default();
+        config.admin_token = configured_secret("FORNAX_RELAY_ADMIN_TOKEN")
+            .map_err(|message| format!("Refusing to start without the configured FORNAX_RELAY_ADMIN_TOKEN: {message}"))?
+            .unwrap_or_default();
         config.max_file_bytes = env_number("FORNAX_RELAY_MAX_FILE_BYTES", config.max_file_bytes);
         config.min_free_gb = env_number("FORNAX_RELAY_MIN_FREE_GB", config.min_free_gb);
         config.retention_sec = env_number("FORNAX_RELAY_RETENTION_SEC", config.retention_sec);
         config.rclone_bin = env_text("FORNAX_RELAY_RCLONE_BIN").unwrap_or(config.rclone_bin);
         config.rclone_remote = env_text("FORNAX_RELAY_RCLONE_REMOTE").unwrap_or_default();
         config.rclone_config = env_text("FORNAX_RELAY_RCLONE_CONFIG").map(|raw| expand_home(&raw));
-        config
+        Ok(config)
     }
 }
 
@@ -1640,7 +1642,13 @@ pub fn start(mut config: RelayServerConfig) -> Result<RunningRelay, String> {
 }
 
 pub fn run_from_env() -> i32 {
-    let config = RelayServerConfig::from_env();
+    let config = match RelayServerConfig::from_env() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("{message}");
+            return 1;
+        }
+    };
     let running = match start(config.clone()) {
         Ok(running) => running,
         Err(message) => {
