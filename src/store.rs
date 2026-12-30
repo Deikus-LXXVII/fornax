@@ -1878,19 +1878,25 @@ impl Store {
             .optional()
     }
 
-    pub fn protect_pending_launches(&self, message_after: f64, stop_after: f64) -> DbResult<()> {
+    pub fn protect_pending_launches(&self, now: f64, message_after: f64, stop_after: f64) -> DbResult<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "update agent_notifications set next_attempt_at=max(next_attempt_at, ?)
+            "update agent_notifications set created_at=?, next_attempt_at=max(next_attempt_at, ?)
              where delivered_at is null and expired_at is null and next_attempt_at is not null
              and wait_id in (select wait_id from gpu_wait_queue where launch_pending_since is not null)",
-            [message_after],
+            [now, message_after],
         )?;
         tx.execute(
             "update sessions set auto_stop_after_ts=max(auto_stop_after_ts, ?)
              where auto_stop_after_ts is not null
              and name in (select session_name from gpu_wait_queue where launch_pending_since is not null)",
+            [stop_after],
+        )?;
+        tx.execute(
+            "update jobs set stop_after_ts=max(coalesce(stop_after_ts, 0), ?)
+             where stop_pending=1
+             and session_name in (select session_name from gpu_wait_queue where launch_pending_since is not null)",
             [stop_after],
         )?;
         tx.commit()
@@ -1921,8 +1927,8 @@ impl Store {
         } else {
             let message = crate::events::render_event(notification_id, kind, payload);
             tx.execute(
-                "update agent_notifications set message=?, created_at=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
-                params![message, now, now, notification_id],
+                "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
+                params![message, now, notification_id],
             )?
         };
         let row = if updated == 1 {

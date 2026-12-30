@@ -965,28 +965,45 @@ fn wait_gpu_launch_validation_request_hash_and_queued_relay_launch() {
     colab.with(|state| state.exec_ok = true);
     let installs = || colab.with(|state| state.launch_scripts.iter().filter(|script| script.contains("fornax_relay_installed")).count());
     let installs_before = installs();
-    engine
-        .store
-        .execute_raw(&format!(
-            "delete from deliveries where job_id='{job_id}'; delete from jobs where job_id='{job_id}';
-             update gpu_wait_queue set launch_pending_since={allocate_at} where wait_id='{wait_id}';"
-        ))
+    let interrupt = |allocated_at: f64| {
+        engine
+            .store
+            .execute_raw(&format!(
+                "delete from deliveries where job_id='{job_id}'; delete from jobs where job_id='{job_id}';
+                 update gpu_wait_queue set launch_pending_since={allocated_at} where wait_id='{wait_id}';"
+            ))
+            .unwrap();
+    };
+    interrupt(wait_row.created_at);
+    let other_job = engine
+        .launch_job(fornax::engine::LaunchArgs {
+            session: "q1".to_string(),
+            name: "other".to_string(),
+            command: "python other.py".to_string(),
+            ..Default::default()
+        })
         .unwrap();
+    engine.process_queue_at(allocate_at + 20.0).unwrap();
+    assert!(engine.store.get_job(&job_id).unwrap().is_none());
+    assert_eq!(installs(), installs_before, "the relay settings of another job on the VM stay untouched");
+    let other_id = other_job["job"]["job_id"].as_str().unwrap();
+    engine.store.execute_raw(&format!("delete from jobs where job_id='{other_id}';")).unwrap();
+
+    interrupt(allocate_at);
     colab.with(|state| {
-        let ready_hook = state.exec_hook.take().unwrap();
-        state.exec_hook = Some(Arc::new(move |session, code| {
-            if code.contains("__FORNAX_JOB_STARTED__") {
-                return Some(fornax::colab::CommandResult {
-                    returncode: 0,
-                    stdout: "__FORNAX_JOB_STARTED__\n".to_string(),
-                    stderr: String::new(),
-                });
-            }
-            ready_hook(session, code)
+        state.exec_hook = Some(Arc::new(move |_session, code| {
+            let answer = if code.contains("__FORNAX_JOB_STARTED__") {
+                "__FORNAX_JOB_STARTED__\n"
+            } else if code.contains("__FORNAX_RELAY_READY__") {
+                "__FORNAX_RELAY_READY__{\"ready\": false, \"reason\": \"token expired\"}\n"
+            } else {
+                return None;
+            };
+            Some(fornax::colab::CommandResult { returncode: 0, stdout: answer.to_string(), stderr: String::new() })
         }));
     });
     engine.process_queue_at(allocate_at + 30.0).unwrap();
-    assert!(engine.store.get_job(&job_id).unwrap().is_some());
+    assert!(engine.store.get_job(&job_id).unwrap().is_some(), "a running job is picked up even with an expiring token");
     assert_eq!(installs(), installs_before, "a running job keeps its relay token");
     relay.shutdown();
 }

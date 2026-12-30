@@ -9,7 +9,7 @@
 
 ### Restart during a queued launch
 
-- When Fornax restarts between the GPU allocation and the attached launch, it now starts the attached job itself. The VM starts each job id once, so the command never runs twice. The automatic stop of that VM waits 7 minutes from the restart. If the VM is gone, or another job started on that session after the allocation, Fornax starts nothing and reports `launch_error`.
+- When Fornax restarts between the GPU allocation and the attached launch, it now starts the attached job itself. The VM starts each job id once, so the command never runs twice. The automatic stop of that VM waits 7 minutes from the restart. A job that already runs is always picked up; a job that never started is started only within one hour of the allocation. If the VM is gone, or another job started on that session after the allocation, Fornax starts nothing and reports `launch_error`.
 
 ### T3 wake-up and queued launches
 
