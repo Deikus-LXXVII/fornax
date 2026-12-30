@@ -181,16 +181,30 @@ pub fn build_job_shell_script(plan: &LaunchPlan<'_>) -> String {
     )
 }
 
+pub const UNFINISHED_LAUNCH_MARKER: &str = "__FORNAX_LAUNCH_UNFINISHED__";
+
 const LAUNCHER_TEMPLATE: &str = r#"import json, os, subprocess
 script = __SCRIPT__
-proc = subprocess.Popen(['bash', '-lc', script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+pid_file = os.path.join(__PIDS_DIR__, __JOB_ID__)
 os.makedirs(__PIDS_DIR__, exist_ok=True)
-with open(os.path.join(__PIDS_DIR__, __JOB_ID__), 'w') as handle:
-    handle.write(str(proc.pid))
-with open(__HB__, 'a'):
-    os.utime(__HB__, None)
-subprocess.Popen(['python3', '-c', __DEADMAN__, '--fornax-deadman'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-print('__FORNAX_LAUNCH__' + json.dumps({'pid': proc.pid, 'log_path': __LOG__}))
+try:
+    os.close(os.open(pid_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    first_launch = True
+except FileExistsError:
+    first_launch = False
+if first_launch:
+    proc = subprocess.Popen(['bash', '-lc', script], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    with open(pid_file, 'w') as handle:
+        handle.write(str(proc.pid))
+    with open(__HB__, 'a'):
+        os.utime(__HB__, None)
+    subprocess.Popen(['python3', '-c', __DEADMAN__, '--fornax-deadman'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+with open(pid_file) as handle:
+    recorded_pid = handle.read().strip()
+if recorded_pid:
+    print('__FORNAX_LAUNCH__' + json.dumps({'pid': int(recorded_pid), 'log_path': __LOG__}))
+else:
+    print('__UNFINISHED__')
 "#;
 
 pub fn build_launcher_script(plan: &LaunchPlan<'_>) -> String {
@@ -203,6 +217,7 @@ pub fn build_launcher_script(plan: &LaunchPlan<'_>) -> String {
         plan.deadman_sec,
     ));
     LAUNCHER_TEMPLATE
+        .replace("__UNFINISHED__", UNFINISHED_LAUNCH_MARKER)
         .replace("__SCRIPT__", &python_string_literal(&build_job_shell_script(plan)))
         .replace("__PIDS_DIR__", &python_string_literal(JOB_PIDS_DIR))
         .replace("__JOB_ID__", &python_string_literal(plan.job_id))
@@ -299,6 +314,44 @@ mod tests {
         use std::io::Write;
         child.stdin.take().unwrap().write_all(launcher.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success(), "launcher must be valid python");
+    }
+
+    fn run_launcher(launcher: &str) -> String {
+        let output = Command::new("python3").args(["-c", launcher]).output().expect("python3 available");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn launching_the_same_job_id_twice_starts_the_command_once() {
+        let dir = temp_dir("twice");
+        let log = dir.join("job.log");
+        let plan = LaunchPlan {
+            job_id: "job-twice",
+            command: "echo ran",
+            log_path: log.to_str().unwrap(),
+            done_tag: "__FORNAX_DONE__:job-twice",
+            deadman_sec: 2700,
+        };
+        let launcher = build_launcher_script(&plan)
+            .replace(JOB_PIDS_DIR, dir.join("pids").to_str().unwrap())
+            .replace(HEARTBEAT_PATH, dir.join("hb").to_str().unwrap())
+            .replace("Popen(['python3', '-c'", "Popen(['true', '-c'");
+        let first = parse_launcher_pid(&run_launcher(&launcher));
+        assert!(first.is_some());
+        assert_eq!(parse_launcher_pid(&run_launcher(&launcher)), first);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read_log = || std::fs::read_to_string(&log).unwrap_or_default();
+        while !read_log().contains("__FORNAX_DONE__") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read_log().matches("__FORNAX_START__").count(), 1);
+
+        std::fs::write(dir.join("pids").join("job-twice"), "").unwrap();
+        let unfinished = run_launcher(&launcher);
+        assert!(unfinished.contains(UNFINISHED_LAUNCH_MARKER));
+        assert_eq!(parse_launcher_pid(&unfinished), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

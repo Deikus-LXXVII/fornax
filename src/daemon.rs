@@ -225,6 +225,7 @@ pub fn run_daemon(cfg: Config) -> Result<(), String> {
 
     let engine = build_engine(cfg.clone())?;
     engine.set_queue_processor_active(true);
+    engine.hold_messages_of_interrupted_launches(now_ts()).map_err(|error| error.to_string())?;
     let log = Arc::new(DaemonLog::new(cfg.log_path(), MAX_LOG_BYTES));
     let tcp_listeners = bind_tcp(&hosts, cfg.bind_port)?;
     let unix_listener = bind_unix_socket(&cfg.socket_path())?;

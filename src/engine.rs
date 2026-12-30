@@ -15,7 +15,9 @@ use crate::experiment_card::{finished_card, launch_context, merge_card_into_reco
 use crate::experiments::append_experiment;
 use crate::preflight::{validate_preflight, QueuedLaunch};
 use crate::relay_client::install_staged_relay_on_session;
-use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
+use crate::launcher::{
+    build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan, UNFINISHED_LAUNCH_MARKER,
+};
 use crate::scrub::scrub_colab_output;
 use crate::store::{Activity, Job, NewJob, SlotHold, Store, Transition, WaitRow};
 use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
@@ -212,6 +214,10 @@ fn non_empty_argument(field: &str, value: &str, allowed: &str, hint: &str) -> Re
         ));
     }
     Ok(())
+}
+
+fn queued_job_id(wait: &WaitRow) -> String {
+    format!("job-{}", wait.wait_id.trim_start_matches("wait-"))
 }
 
 fn stored_json_matches(stored: Option<&str>, expected: Option<&Value>) -> bool {
@@ -1015,6 +1021,10 @@ impl Engine {
     }
 
     pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
+        self.launch_job_as(format!("job-{}", random_hex(5)), args)
+    }
+
+    fn launch_job_as(&self, job_id: String, args: LaunchArgs) -> ToolResult<Value> {
         let requested_session = validate_existing_session_arg(&args.session)?;
         non_empty_argument("name", &args.name, "non-empty string", "Provide a short descriptive job name such as 'train-lora'.")?;
         non_empty_argument(
@@ -1041,7 +1051,6 @@ impl Engine {
             }
             None => None,
         };
-        let job_id = format!("job-{}", random_hex(5));
         let artifact_spec = match &args.artifacts {
             Some(raw) => {
                 let spec = ArtifactSpec::parse(raw)?;
@@ -1079,6 +1088,9 @@ impl Engine {
             }
             Err(error) => return Err(error.into()),
         };
+        if result.stdout.contains(UNFINISHED_LAUNCH_MARKER) {
+            return Err(ToolError::Runtime(format!("an earlier launch of {job_id} on {clean_session} stopped halfway")));
+        }
         let launcher_pid = parse_launcher_pid(&result.stdout);
         let experiment_context = launch_context(&experiment_meta, &job_id, &script_digest, &accelerator);
         let job = self.store.create_job_and_clear_stop_state(
@@ -1261,7 +1273,7 @@ impl Engine {
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         let launched = self
-            .launch_job(LaunchArgs {
+            .launch_job_as(queued_job_id(wait), LaunchArgs {
                 session: wait.session_name.clone(),
                 name: queued.name,
                 command: queued.command,
@@ -1297,6 +1309,82 @@ impl Engine {
         ])
     }
 
+    fn finish_queued_launch(
+        &self,
+        wait: &WaitRow,
+        notification_id: Option<i64>,
+        mut payload: Value,
+        outcome: Result<String, String>,
+        now: f64,
+    ) -> ToolResult<()> {
+        if let Some(fields) = payload.as_object_mut() {
+            match outcome {
+                Ok(job_id) => {
+                    fields.remove("auto_stop_in_sec");
+                    fields.insert("job_id".to_string(), json!(job_id));
+                }
+                Err(error) => {
+                    let message = truncate_chars(&scrub_colab_output(&error), 400);
+                    fields.insert("launch_error".to_string(), json!(message));
+                }
+            }
+        }
+        match (notification_id, wait.notify_thread.as_deref()) {
+            (Some(id), Some(thread)) => {
+                self.store.update_or_followup_wait_notification(
+                    id,
+                    thread,
+                    EventKind::GpuAllocated,
+                    &wait.wait_id,
+                    &payload,
+                    now,
+                )?;
+            }
+            _ => self.store.finish_pending_launch(&wait.wait_id)?,
+        }
+        Ok(())
+    }
+
+    pub fn hold_messages_of_interrupted_launches(&self, now: f64) -> ToolResult<()> {
+        Ok(self.store.hold_pending_launch_notifications(now + QUEUED_LAUNCH_NOTIFY_DELAY_SEC)?)
+    }
+
+    fn resume_launch(&self, wait: &WaitRow, pending_since: f64, now: f64) -> ToolResult<Result<String, String>> {
+        let job_id = queued_job_id(wait);
+        if self.store.get_job(&job_id)?.is_some() {
+            return Ok(Ok(job_id));
+        }
+        if now - pending_since >= QUEUE_SAFETY_SEC {
+            return Ok(Err("Fornax was down too long after the allocation; the attached job was not started".to_string()));
+        }
+        if self.store.has_job_since(&wait.session_name, pending_since)? {
+            return Ok(Err("another job started on this session first; the attached job was not started".to_string()));
+        }
+        let raw_launch = wait.launch_json.as_deref().unwrap_or_default();
+        Ok(self.run_queued_launch(wait, raw_launch).map_err(|error| {
+            format!("Fornax restarted during this launch, so the job may already be running; check the VM before you start it again: {error}")
+        }))
+    }
+
+    fn resume_interrupted_launches(&self, now: f64) -> ToolResult<()> {
+        for wait in self.store.waits_with_pending_launch()? {
+            let Some(pending_since) = wait.launch_pending_since else { continue };
+            let outcome = self.resume_launch(&wait, pending_since, now)?;
+            let mut payload = self.wait_payload(&wait, "gpu_allocated", "allocated", wait.allocated_tier.as_deref(), None);
+            let auto_stop_at = self.store.get_session(&wait.session_name)?.and_then(|session| session.auto_stop_after_ts);
+            if let Some(fields) = payload.as_object_mut() {
+                match auto_stop_at {
+                    Some(deadline) => fields.insert("auto_stop_in_sec".to_string(), json!((deadline - now).max(0.0).round())),
+                    None => fields.remove("auto_stop_in_sec"),
+                };
+            }
+            let notification_id = self.store.allocation_notification_id(&wait.wait_id)?;
+            self.finish_queued_launch(&wait, notification_id, payload, outcome, now)?;
+            self.notification_waker.wake();
+        }
+        Ok(())
+    }
+
     fn settle_wait(&self, wait: &WaitRow, result: &Value, now: f64) -> ToolResult<()> {
         if result.get("allocated").and_then(Value::as_bool) == Some(true) {
             let tier = result.get("accelerator").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1327,32 +1415,8 @@ impl Engine {
                 return Ok(());
             };
             if let Some(raw_launch) = &wait.launch_json {
-                match self.run_queued_launch(wait, raw_launch) {
-                    Ok(job_id) => {
-                        if let Some(fields) = payload.as_object_mut() {
-                            fields.remove("auto_stop_in_sec");
-                            fields.insert("job_id".to_string(), json!(job_id));
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(fields) = payload.as_object_mut() {
-                            fields.insert(
-                                "launch_error".to_string(),
-                                json!(truncate_chars(&scrub_colab_output(&error), 400)),
-                            );
-                        }
-                    }
-                }
-                if let (Some(id), Some(thread)) = (notification_id, wait.notify_thread.as_deref()) {
-                    self.store.update_or_followup_wait_notification(
-                        id,
-                        thread,
-                        EventKind::GpuAllocated,
-                        &wait.wait_id,
-                        &payload,
-                        now,
-                    )?;
-                }
+                let outcome = self.run_queued_launch(wait, raw_launch);
+                self.finish_queued_launch(wait, notification_id, payload, outcome, now)?;
             }
             if notification_id.is_some() {
                 self.notification_waker.wake();
@@ -1400,6 +1464,7 @@ impl Engine {
     }
 
     pub fn process_queue_at(&self, now: f64) -> ToolResult<usize> {
+        self.resume_interrupted_launches(now)?;
         let waits = self.store.due_waits(now)?;
         let batch_started = Instant::now();
         let clock = || now + batch_started.elapsed().as_secs() as f64;

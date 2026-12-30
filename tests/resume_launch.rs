@@ -1,0 +1,170 @@
+mod common;
+
+use common::*;
+use fornax::colab::CommandResult;
+use fornax::engine::Engine;
+use fornax::preflight::QueuedLaunch;
+use serde_json::{json, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+
+const ALLOCATED_AT: f64 = 105.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Crash {
+    BeforeTheJobStarted,
+    AfterTheJobStarted,
+}
+
+fn queue_with_launch(h: &Harness, thread: Option<&str>) -> String {
+    let launch = QueuedLaunch::parse_value(&json!({"name": "train", "command": "python train.py"})).unwrap();
+    let queued = h
+        .engine
+        .enqueue_wait_with_launch("gpu-vm", &["L4".to_string()], false, 600, 10, thread, Some(&launch), None, 100.0)
+        .unwrap();
+    queued["wait_id"].as_str().unwrap().to_string()
+}
+
+fn crash_during_launch(h: &Harness, crash: Crash) {
+    h.colab.with(|state| state.exec_hook = Some(Arc::new(|_, _| panic!("daemon killed"))));
+    assert!(catch_unwind(AssertUnwindSafe(|| h.engine.process_queue_at(ALLOCATED_AT))).is_err());
+    let already_started = crash == Crash::AfterTheJobStarted;
+    h.colab.with(|state| {
+        state.exec_hook = already_started.then(|| -> ExecHook {
+            Arc::new(|_, _| {
+                Some(CommandResult {
+                    returncode: 0,
+                    stdout: "__FORNAX_LAUNCH__{\"pid\": 777, \"log_path\": \"/content/train.log\"}".to_string(),
+                    stderr: String::new(),
+                })
+            })
+        });
+    });
+}
+
+fn restarted(h: &Harness) -> Engine {
+    Engine::new(h.engine.cfg.clone(), h.colab.clone(), h.engine.store.clone(), h.t3_login.clone(), h.waker.clone())
+}
+
+fn launches(h: &Harness) -> usize {
+    h.colab.with(|state| state.launch_scripts.len())
+}
+
+fn delivered_payload(h: &Harness, engine: &Engine, now: f64) -> Value {
+    engine.deliver_due_notifications(now).unwrap();
+    let calls = h.waker.calls();
+    assert_eq!(calls.len(), 1, "the agent hears about the allocation once");
+    calls[0].payload()
+}
+
+#[test]
+fn a_restart_between_allocation_and_launch_still_starts_the_attached_job() {
+    let h = harness(vec![]);
+    let wait_id = queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    assert_eq!(h.engine.store.get_wait(&wait_id).unwrap().unwrap().status, "allocated");
+    assert!(h.engine.store.list_jobs("").unwrap().is_empty());
+
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    let jobs = engine.store.list_jobs("").unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((jobs[0].name.as_str(), jobs[0].session_name.as_str()), ("train", "gpu-vm"));
+    assert!(engine.store.get_session("gpu-vm").unwrap().unwrap().auto_stop_after_ts.is_none());
+    let payload = delivered_payload(&h, &engine, ALLOCATED_AT + 30.0);
+    assert_eq!(payload["job_id"], json!(jobs[0].job_id));
+    assert!(payload.get("launch_error").is_none() && payload.get("auto_stop_in_sec").is_none());
+
+    engine.process_queue_at(ALLOCATED_AT + 60.0).unwrap();
+    assert_eq!(launches(&h), 1, "a finished launch is not repeated");
+}
+
+#[test]
+fn a_restarted_launch_asks_the_vm_for_the_same_job_id() {
+    let h = harness(vec![]);
+    let wait_id = queue_with_launch(&h, None);
+    crash_during_launch(&h, Crash::AfterTheJobStarted);
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    let jobs = engine.store.list_jobs("").unwrap();
+    assert_eq!(jobs[0].job_id, wait_id.replacen("wait-", "job-", 1));
+    assert_eq!(jobs[0].launcher_pid, Some(777));
+}
+
+#[test]
+fn a_restart_after_the_job_was_recorded_only_corrects_the_message() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    h.engine
+        .store
+        .execute_raw(
+            "create trigger fail_message before update of message on agent_notifications when new.message like '%\"job_id\"%'
+             begin select raise(abort, 'killed'); end;",
+        )
+        .unwrap();
+    assert!(h.engine.process_queue_at(ALLOCATED_AT).is_err());
+    h.engine.store.execute_raw("drop trigger fail_message;").unwrap();
+    assert_eq!(launches(&h), 1);
+
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    assert_eq!(launches(&h), 1);
+    assert_eq!(engine.store.list_jobs("").unwrap().len(), 1);
+    assert!(delivered_payload(&h, &engine, ALLOCATED_AT + 30.0)["job_id"].is_string());
+}
+
+#[test]
+fn a_long_outage_reports_the_lost_launch_and_starts_nothing() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    let engine = restarted(&h);
+    let back_at = ALLOCATED_AT + 421.0;
+    engine.process_queue_at(back_at).unwrap();
+    assert_eq!(launches(&h), 0);
+    let payload = delivered_payload(&h, &engine, back_at);
+    assert!(payload["launch_error"].as_str().unwrap().contains("not started"), "{payload}");
+    assert_eq!(payload["auto_stop_in_sec"], json!(0.0));
+}
+
+#[test]
+fn a_job_the_agent_started_meanwhile_is_not_doubled() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    let engine = restarted(&h);
+    launch(&h, "gpu-vm", "manual", true);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    assert_eq!(launches(&h), 1);
+    assert_eq!(engine.store.list_jobs("").unwrap().len(), 1);
+    assert!(delivered_payload(&h, &engine, ALLOCATED_AT + 30.0)["launch_error"].is_string());
+}
+
+#[test]
+fn a_failed_restarted_launch_warns_that_the_job_may_run_and_is_not_retried() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    h.colab.with(|state| state.exec_ok = false);
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    engine.process_queue_at(ALLOCATED_AT + 60.0).unwrap();
+    assert_eq!(launches(&h), 1);
+    let payload = delivered_payload(&h, &engine, ALLOCATED_AT + 60.0);
+    assert!(payload["launch_error"].as_str().unwrap().contains("may already be running"), "{payload}");
+    assert_eq!(payload["auto_stop_in_sec"], json!(390.0));
+}
+
+#[test]
+fn the_message_waits_for_the_restarted_launch() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    let engine = restarted(&h);
+    let back_at = ALLOCATED_AT + 200.0;
+    engine.hold_messages_of_interrupted_launches(back_at).unwrap();
+    engine.deliver_due_notifications(back_at).unwrap();
+    assert!(h.waker.calls().is_empty());
+    engine.process_queue_at(back_at).unwrap();
+    assert!(delivered_payload(&h, &engine, back_at)["job_id"].is_string());
+}

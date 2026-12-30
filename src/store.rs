@@ -110,7 +110,8 @@ create table if not exists gpu_wait_queue(
     last_attempt_at real,
     attempts int not null default 0,
     allocated_tier text,
-    error text
+    error text,
+    launch_pending_since real
 );
 create index if not exists idx_wait_status on gpu_wait_queue(status, created_at);
 
@@ -145,7 +146,8 @@ const NOTIFICATION_MIGRATIONS: [(&str, &str); 2] = [
     ("superseded_by", "integer"),
 ];
 
-const WAIT_MIGRATIONS: [(&str, &str); 5] = [
+const WAIT_MIGRATIONS: [(&str, &str); 6] = [
+    ("launch_pending_since", "real"),
     ("held_by", "text"),
     ("held_since", "real"),
     ("notify_thread", "text"),
@@ -545,6 +547,7 @@ pub struct WaitRow {
     pub launch_json: Option<String>,
     pub preflight_json: Option<String>,
     pub hold: Option<SlotHold>,
+    pub launch_pending_since: Option<f64>,
 }
 
 impl WaitRow {
@@ -577,6 +580,7 @@ impl WaitRow {
             launch_json: row.get("launch_json")?,
             preflight_json: row.get("preflight_json")?,
             hold: SlotHold::from_row(row)?,
+            launch_pending_since: row.get("launch_pending_since")?,
         })
     }
 
@@ -875,6 +879,11 @@ pub(crate) fn insert_event_notification(
     let message = crate::events::render_event(id, kind, payload);
     conn.execute("update agent_notifications set message=? where id=?", params![message, id])?;
     conn.query_row("select * from agent_notifications where id=?", [id], NotificationRow::from_row)
+}
+
+fn clear_pending_launch(conn: &Connection, wait_id: &str) -> DbResult<()> {
+    conn.execute("update gpu_wait_queue set launch_pending_since=null where wait_id=?", [wait_id])?;
+    Ok(())
 }
 
 fn expire_superseded_notification(conn: &Connection, id: i64, error: &str, now: f64) -> DbResult<bool> {
@@ -1810,8 +1819,10 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "update gpu_wait_queue set status='allocated', allocated_tier=?1, error=null where wait_id=?2 and status='queued'",
-            params![tier, wait_id],
+            "update gpu_wait_queue set status='allocated', allocated_tier=?1, error=null,
+                launch_pending_since=case when launch_json is null then null else ?3 end
+             where wait_id=?2 and status='queued'",
+            params![tier, wait_id, now],
         )?;
         if changed != 1 {
             return Ok(None);
@@ -1845,6 +1856,46 @@ impl Store {
         Ok(Some(notification_id))
     }
 
+    pub fn waits_with_pending_launch(&self) -> DbResult<Vec<WaitRow>> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("select * from gpu_wait_queue where launch_pending_since is not null order by launch_pending_since")?;
+        let rows = statement.query_map([], WaitRow::from_row)?.collect::<DbResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn finish_pending_launch(&self, wait_id: &str) -> DbResult<()> {
+        clear_pending_launch(&self.conn(), wait_id)
+    }
+
+    pub fn allocation_notification_id(&self, wait_id: &str) -> DbResult<Option<i64>> {
+        self.conn()
+            .query_row(
+                "select id from agent_notifications where wait_id=? and kind=? and superseded_by is null order by id desc limit 1",
+                [wait_id, crate::events::EventKind::GpuAllocated.name()],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn hold_pending_launch_notifications(&self, until: f64) -> DbResult<()> {
+        self.conn().execute(
+            "update agent_notifications set next_attempt_at=max(next_attempt_at, ?)
+             where delivered_at is null and expired_at is null and next_attempt_at is not null
+             and wait_id in (select wait_id from gpu_wait_queue where launch_pending_since is not null)",
+            [until],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_job_since(&self, session: &str, since: f64) -> DbResult<bool> {
+        self.conn().query_row(
+            "select exists(select 1 from jobs where session_name=? and created_at >= ?)",
+            params![session, since],
+            |row| row.get(0),
+        )
+    }
+
     pub fn update_or_followup_wait_notification(
         &self,
         notification_id: i64,
@@ -1856,6 +1907,7 @@ impl Store {
     ) -> DbResult<NotificationRow> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        clear_pending_launch(&tx, wait_id)?;
         let updated = if self.claimed_notifications().contains(&notification_id) {
             0
         } else {
