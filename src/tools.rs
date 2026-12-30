@@ -116,7 +116,7 @@ fn build_tools() -> Vec<Value> {
                         "type": "array",
                         "minItems": 1,
                         "items": {"type": "string"},
-                        "description": "Ordered preference from H100, G4, A100, L4, T4, v6e1, v5e1, CPU, e.g. ['G4','A100','L4']",
+                        "description": "Ordered preference from H100, G4, A100, L4, T4, v6e1, v5e1, CPU, e.g. ['L4','G4','A100']. L4, when listed, is always asked before G4, A100 and H100; leave it out if the job cannot run on 22 GB",
                     },
                     "high_mem": {"type": "boolean", "default": false},
                     "async_wait": {"type": "boolean", "default": false},

@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Waits held by your own VM
+
+- A queued GPU wait that Colab refuses with HTTP 412 ("too many sessions") on every tier is now held while the account's own VMs run. It sends no requests, its deadline does not run (at most 24 hours in total), and it continues when one of those VMs stops. `fornax_overview` shows `held_by`. Before, such a wait polled until its deadline ran out.
+- A synchronous wait refused this way returns at once with `held_by` and a hint to use `async_wait=true`.
+- `fornax_capacity` no longer counts HTTP 412 refusals as missing capacity. They are in the new `own_vm_refusals` field. Existing rows are classified once when the database opens.
+- `fornax_wait_gpu` and `fornax wait` ask for `L4` before `G4`, `A100` and `H100` when the caller lists it.
+
 ### T3 wake-up and queued launches
 
 - Replaced webhooks with T3 MCP wake-up notifications (`t3_thread_send(mode:"auto")`) delivered from the new `agent_notifications` SQLite outbox by a single daemon sender thread. Events are rendered through the `EventKind` registry (12 events, including `job_session_lost` and `delivery_failed`) with `[fornax] <event>: <summary>`, `Next: <action>`, and compact JSON. Retries run at 30 s, 2 min, and 10 min before giving up and keeping `last_error`; missing or expired login keeps rows pending.

@@ -1,6 +1,6 @@
 use crate::capabilities::{validate_existing_session_arg, validate_proc_pattern};
 use crate::errors::CapabilityValidationError;
-use crate::colab::{verify_active_session_on, Colab, StopOutcome};
+use crate::colab::{verify_active_session_on, Colab, SessionList, StopOutcome};
 use crate::config::Config;
 use crate::delivery::{ArtifactSpec, Delivery, Stage};
 use crate::delivery_runner::{self, DeliveryClock, DeliveryContext, ElapsedSource, ExhaustedDelivery};
@@ -21,7 +21,7 @@ use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
 use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
 use crate::util::{iso_utc, now_ts, random_hex, stable_hash, truncate_chars};
 use crate::waiter::{
-    attempt_tier, existing_session_result, queue_failure_message, AttemptContext,
+    attempt_round, existing_session_result, queue_failure_message, still_holds_slot, AttemptContext, RoundOutcome,
 };
 use crate::wake::{NotifyThread, T3LoginState, T3LoginStore, ThreadWaker, WakeError};
 use crate::watchdog::{
@@ -1380,32 +1380,22 @@ impl Engine {
         Ok(())
     }
 
-    fn attempt_wait(&self, wait: &WaitRow, now: f64) -> ToolResult<Option<Value>> {
-        if let Some(reused) = existing_session_result(self.colab.as_ref(), &wait.session_name, &wait.tiers)? {
-            return Ok(Some(reused));
+    fn attempt_wait(&self, wait: &WaitRow, sessions: &SessionList, now: f64) -> ToolResult<RoundOutcome> {
+        if let Some(reused) = existing_session_result(sessions, &wait.session_name, &wait.tiers)? {
+            return Ok(RoundOutcome::Settled(reused));
         }
         let started = Instant::now();
-        let base_elapsed = (now - wait.created_at).max(0.0);
-        let mut attempts: Vec<Value> = Vec::new();
+        let context = AttemptContext {
+            colab: self.colab.as_ref(),
+            store: self.store.as_ref(),
+            session: &wait.session_name,
+            high_mem: wait.high_mem,
+            base_elapsed_sec: (now - wait.created_at - wait.total_hold_sec()).max(0.0),
+            started,
+        };
         let attempt_number = u32::try_from(wait.attempts).unwrap_or(0) + 1;
-        for tier in &wait.tiers {
-            let elapsed = base_elapsed + started.elapsed().as_secs_f64();
-            if elapsed >= wait.max_wait_sec as f64 {
-                return Ok(Some(json!({"allocated": false, "timed_out": true})));
-            }
-            let context = AttemptContext {
-                colab: self.colab.as_ref(),
-                store: self.store.as_ref(),
-                session: &wait.session_name,
-                high_mem: wait.high_mem,
-                base_elapsed_sec: base_elapsed,
-                started,
-            };
-            if let Some(result) = attempt_tier(&context, tier, attempt_number, &mut attempts)? {
-                return Ok(Some(result));
-            }
-        }
-        Ok(None)
+        let out_of_time = || now + started.elapsed().as_secs_f64() >= wait.deadline_at;
+        attempt_round(&context, &wait.tiers, attempt_number, sessions, &mut Vec::new(), &out_of_time)
     }
 
     pub fn process_queue_at(&self, now: f64) -> ToolResult<usize> {
@@ -1413,22 +1403,31 @@ impl Engine {
         let batch_started = Instant::now();
         let clock = || now + batch_started.elapsed().as_secs() as f64;
         let mut processed = 0;
-        for wait in waits {
+        for mut wait in waits {
             processed += 1;
             let wait_now = clock();
-            if wait_now >= wait.deadline_at {
+            if wait_now >= wait.deadline_with_hold(wait_now) {
                 self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), wait_now)?;
                 continue;
             }
-            self.store.record_wait_attempt(&wait.wait_id, wait_now)?;
-            let attempted = self.attempt_wait(&wait, wait_now);
+            if wait.hold.is_some() {
+                self.store.mark_wait_attempt_end(&wait.wait_id, wait_now)?;
+            }
+            let sessions = self.colab.list_sessions();
+            let own_session_is_up = sessions.find_active(&wait.session_name).is_some();
+            if !own_session_is_up && wait.hold.as_ref().is_some_and(|hold| still_holds_slot(hold, &sessions, wait_now)) {
+                continue;
+            }
+            self.store.start_wait_attempt(&mut wait, wait_now)?;
+            let attempted = self.attempt_wait(&wait, &sessions, wait_now);
             let settled_at = clock();
             match attempted {
-                Ok(Some(result)) => self.settle_wait(&wait, &result, settled_at)?,
-                Ok(None) if settled_at >= wait.deadline_at => {
+                Ok(RoundOutcome::Settled(result)) => self.settle_wait(&wait, &result, settled_at)?,
+                Ok(_) if settled_at >= wait.deadline_at => {
                     self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), settled_at)?
                 }
-                Ok(None) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
+                Ok(RoundOutcome::HeldBy(holders)) => self.store.hold_wait(&wait.wait_id, &holders, settled_at)?,
+                Ok(RoundOutcome::TryLater) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
                 Err(error) => self.settle_wait(
                     &wait,
                     &json!({"allocated": false, "error": error.to_string()}),

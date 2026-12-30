@@ -145,7 +145,9 @@ const NOTIFICATION_MIGRATIONS: [(&str, &str); 2] = [
     ("superseded_by", "integer"),
 ];
 
-const WAIT_MIGRATIONS: [(&str, &str); 3] = [
+const WAIT_MIGRATIONS: [(&str, &str); 5] = [
+    ("held_by", "text"),
+    ("held_since", "real"),
     ("notify_thread", "text"),
     ("launch_json", "text"),
     ("preflight_json", "text"),
@@ -479,6 +481,50 @@ impl SessionRow {
     }
 }
 
+pub const MAX_TOTAL_HOLD_SEC: f64 = 24.0 * 3600.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotHolder {
+    pub session: String,
+    pub accelerator: String,
+}
+
+impl SlotHolder {
+    pub fn list_to_json(holders: &[SlotHolder]) -> Value {
+        holders
+            .iter()
+            .map(|holder| json!({"session": holder.session, "accelerator": holder.accelerator}))
+            .collect()
+    }
+
+    fn list_from_json(raw: &str) -> Option<Vec<SlotHolder>> {
+        let text = |entry: &Value, field: &str| entry.get(field).and_then(Value::as_str).map(str::to_string);
+        serde_json::from_str::<Value>(raw)
+            .ok()?
+            .as_array()?
+            .iter()
+            .map(|entry| Some(SlotHolder { session: text(entry, "session")?, accelerator: text(entry, "accelerator")? }))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotHold {
+    pub holders: Vec<SlotHolder>,
+    pub since: f64,
+}
+
+impl SlotHold {
+    fn from_row(row: &Row<'_>) -> DbResult<Option<SlotHold>> {
+        let holders: Option<String> = row.get("held_by")?;
+        let since: Option<f64> = row.get("held_since")?;
+        Ok(holders
+            .and_then(|raw| SlotHolder::list_from_json(&raw))
+            .zip(since)
+            .map(|(holders, since)| SlotHold { holders, since }))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WaitRow {
     pub wait_id: String,
@@ -497,9 +543,20 @@ pub struct WaitRow {
     pub notify_thread: Option<String>,
     pub launch_json: Option<String>,
     pub preflight_json: Option<String>,
+    pub hold: Option<SlotHold>,
 }
 
 impl WaitRow {
+    pub fn total_hold_sec(&self) -> f64 {
+        (self.deadline_at - self.created_at - self.max_wait_sec as f64).max(0.0)
+    }
+
+    pub fn deadline_with_hold(&self, now: f64) -> f64 {
+        let remaining_hold = (MAX_TOTAL_HOLD_SEC - self.total_hold_sec()).max(0.0);
+        let current_hold = self.hold.as_ref().map_or(0.0, |hold| now - hold.since);
+        self.deadline_at + current_hold.clamp(0.0, remaining_hold)
+    }
+
     fn from_row(row: &Row<'_>) -> DbResult<WaitRow> {
         Ok(WaitRow {
             wait_id: row.get("wait_id")?,
@@ -518,6 +575,7 @@ impl WaitRow {
             notify_thread: row.get("notify_thread")?,
             launch_json: row.get("launch_json")?,
             preflight_json: row.get("preflight_json")?,
+            hold: SlotHold::from_row(row)?,
         })
     }
 
@@ -538,6 +596,8 @@ impl WaitRow {
             "error": self.error,
             "notify_thread": self.notify_thread,
             "has_launch": self.launch_json.is_some(),
+            "held_by": self.hold.as_ref().map(|hold| SlotHolder::list_to_json(&hold.holders)),
+            "held_since": self.hold.as_ref().map(|hold| hold.since),
         })
     }
 }
@@ -607,6 +667,7 @@ pub struct CapacityEvent<'a> {
     pub accelerator: &'a str,
     pub success: bool,
     pub capacity_limited: bool,
+    pub own_vm_refusal: bool,
     pub wait_sec: f64,
     pub session_name: &'a str,
     pub note: &'a str,
@@ -691,6 +752,25 @@ pub(crate) fn ensure_column(conn: &Connection, table: &str, column: &str, declar
     if !existing.iter().any(|name| name == column) {
         conn.execute(&format!("alter table {table} add column {column} {declaration}"), [])?;
     }
+    Ok(())
+}
+
+fn classify_old_capacity_events(conn: &Connection) -> DbResult<()> {
+    let unclassified: bool =
+        conn.query_row("select exists(select 1 from capacity_events where own_vm_refusal is null)", [], |row| row.get(0))?;
+    if unclassified {
+        conn.execute(
+            r#"update capacity_events set own_vm_refusal = success = 0 and (
+                coalesce(note, '') like '%"status": 412%' or coalesce(note, '') like '%refused (precondition failed)%')
+             where own_vm_refusal is null"#,
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn make_held_waits_due(conn: &Connection) -> DbResult<()> {
+    conn.execute("update gpu_wait_queue set last_attempt_at=null where status='queued' and held_by is not null", [])?;
     Ok(())
 }
 
@@ -855,6 +935,8 @@ impl Store {
             ensure_column(&conn, "agent_notifications", column, declaration)?;
         }
         ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
+        ensure_column(&conn, "capacity_events", "own_vm_refusal", "int")?;
+        classify_old_capacity_events(&conn)?;
         conn.execute_batch(DELIVERY_SCHEMA)?;
         for (column, declaration) in DELIVERY_MIGRATIONS {
             ensure_column(&conn, "deliveries", column, declaration)?;
@@ -923,15 +1005,16 @@ impl Store {
     }
 
     pub fn record_capacity_event(&self, event: &CapacityEvent<'_>, now: f64) -> DbResult<()> {
-        let CapacityEvent { accelerator, success, capacity_limited, wait_sec, session_name, note } = *event;
+        let CapacityEvent { accelerator, success, capacity_limited, own_vm_refusal, wait_sec, session_name, note } = *event;
         self.conn().execute(
-            "insert into capacity_events(ts, hour_utc, accelerator, success, capacity_limited, wait_sec, session_name, note) values(?,?,?,?,?,?,?,?)",
+            "insert into capacity_events(ts, hour_utc, accelerator, success, capacity_limited, own_vm_refusal, wait_sec, session_name, note) values(?,?,?,?,?,?,?,?,?)",
             params![
                 now,
                 utc_hour(now),
                 normalize_accelerator(accelerator),
                 i64::from(success),
                 i64::from(capacity_limited),
+                i64::from(own_vm_refusal),
                 (wait_sec * 100.0).round() / 100.0,
                 session_name,
                 truncate_chars(&scrub_colab_output(note), 1250),
@@ -945,7 +1028,7 @@ impl Store {
         let conn = self.conn();
         let mut tier_statement = conn.prepare(
             "select accelerator, count(*), sum(success), sum(capacity_limited), avg(case when success=1 then wait_sec end), max(ts)
-             from capacity_events where ts >= ? group by accelerator order by count(*) desc",
+             from capacity_events where ts >= ? and coalesce(own_vm_refusal, 0) = 0 group by accelerator order by count(*) desc",
         )?;
         let tier_rows = tier_statement
             .query_map([cutoff], |row| {
@@ -960,7 +1043,7 @@ impl Store {
             })?
             .collect::<DbResult<Vec<_>>>()?;
         let mut hour_statement = conn.prepare(
-            "select accelerator, hour_utc, count(*), sum(success) from capacity_events where ts >= ?
+            "select accelerator, hour_utc, count(*), sum(success) from capacity_events where ts >= ? and coalesce(own_vm_refusal, 0) = 0
              group by accelerator, hour_utc order by accelerator, hour_utc",
         )?;
         let hourly = hour_statement
@@ -973,6 +1056,12 @@ impl Store {
                 ))
             })?
             .collect::<DbResult<Vec<_>>>()?;
+
+        let own_vm_refusals: i64 = conn.query_row(
+            "select count(*) from capacity_events where ts >= ? and own_vm_refusal = 1",
+            [cutoff],
+            |row| row.get(0),
+        )?;
 
         let tiers: Vec<Value> = tier_rows
             .iter()
@@ -1037,7 +1126,7 @@ impl Store {
                 })
             })
             .collect();
-        Ok(json!({"window_hours": hours, "tiers": tiers, "by_hour_utc": by_hour}))
+        Ok(json!({"window_hours": hours, "own_vm_refusals": own_vm_refusals, "tiers": tiers, "by_hour_utc": by_hour}))
     }
 
     pub fn upsert_sessions(
@@ -1116,6 +1205,7 @@ impl Store {
                     "update sessions set status='stopped', last_seen=?, auto_stop_after_ts=null, auto_stop_reason=null where name=?",
                     params![now, name],
                 )?;
+                make_held_waits_due(&conn)?;
             }
         }
         Ok(())
@@ -1461,11 +1551,12 @@ impl Store {
     }
 
     pub fn mark_session_stopped(&self, session: &str, now: f64) -> DbResult<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        conn.execute(
             "update sessions set status='stopped', last_seen=?, auto_stop_after_ts=null, auto_stop_reason=null where name=?",
             params![now, session],
         )?;
-        Ok(())
+        make_held_waits_due(&conn)
     }
 
     pub fn stop_candidate_sessions(&self) -> DbResult<Vec<String>> {
@@ -1629,10 +1720,21 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn record_wait_attempt(&self, wait_id: &str, now: f64) -> DbResult<()> {
+    pub fn start_wait_attempt(&self, wait: &mut WaitRow, now: f64) -> DbResult<()> {
+        let deadline = wait.deadline_with_hold(now);
         self.conn().execute(
-            "update gpu_wait_queue set attempts=attempts+1, last_attempt_at=? where wait_id=?",
-            params![now, wait_id],
+            "update gpu_wait_queue set attempts=attempts+1, last_attempt_at=?, deadline_at=?, held_by=null, held_since=null where wait_id=?",
+            params![now, deadline, wait.wait_id],
+        )?;
+        wait.deadline_at = deadline;
+        wait.hold = None;
+        Ok(())
+    }
+
+    pub fn hold_wait(&self, wait_id: &str, holders: &[SlotHolder], now: f64) -> DbResult<()> {
+        self.conn().execute(
+            "update gpu_wait_queue set last_attempt_at=?1, held_by=?2, held_since=?1 where wait_id=?3 and status='queued'",
+            params![now, SlotHolder::list_to_json(holders).to_string(), wait_id],
         )?;
         Ok(())
     }
@@ -2018,13 +2120,13 @@ mod tests {
         let base = 1_800_000_000.0;
         store
             .record_capacity_event(
-                &CapacityEvent { accelerator: "a100", success: true, capacity_limited: false, wait_sec: 3.0, session_name: "s", note: "ok" },
+                &CapacityEvent { accelerator: "a100", success: true, capacity_limited: false, own_vm_refusal: false, wait_sec: 3.0, session_name: "s", note: "ok" },
                 base,
             )
             .unwrap();
         store
             .record_capacity_event(
-                &CapacityEvent { accelerator: "A100", success: false, capacity_limited: true, wait_sec: 0.0, session_name: "s", note: "busy" },
+                &CapacityEvent { accelerator: "A100", success: false, capacity_limited: true, own_vm_refusal: false, wait_sec: 0.0, session_name: "s", note: "busy" },
                 base + 3600.0,
             )
             .unwrap();

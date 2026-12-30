@@ -262,7 +262,14 @@ pub fn compact_overview(engine: &Engine, now: f64) -> Result<Value, rusqlite::Er
         .collect();
     let mut wait_entries: Vec<Value> = waits
         .iter()
-        .map(|wait| json!({"id": wait.wait_id, "s": wait.session_name, "t": wait.tiers}))
+        .map(|wait| {
+            drop_nulls(json!({
+                "id": wait.wait_id,
+                "s": wait.session_name,
+                "t": wait.tiers,
+                "held_by": wait.hold.as_ref().map(|hold| hold.holders.iter().map(|holder| &holder.session).collect::<Vec<_>>()),
+            }))
+        })
         .collect();
 
     let hidden = |total: usize, cap: usize| total.saturating_sub(cap);

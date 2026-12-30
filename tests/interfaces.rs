@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 fn wait_args(extra: Value) -> Value {
-    let mut base = json!({"session": "train-a", "tiers": ["A100", "L4"]});
+    let mut base = json!({"session": "train-a", "tiers": ["A100", "T4"]});
     for (key, value) in extra.as_object().unwrap() {
         base[key] = value.clone();
     }
@@ -51,14 +51,14 @@ fn first_wait_call_returns_token_and_never_touches_colab() {
     let token = first["confirm_token"].as_str().unwrap();
     assert!(token.starts_with("cf-"));
     assert_eq!(first["requested"]["session"], "train-a");
-    assert_eq!(first["requested"]["tiers"], json!(["A100", "L4"]));
+    assert_eq!(first["requested"]["tiers"], json!(["A100", "T4"]));
     assert_eq!(first["requested"]["high_mem"], json!(false));
     assert_eq!(first["requested"]["async_wait"], json!(false));
     let specs = first["requested"]["specs"].as_array().unwrap();
     assert_eq!(specs[0]["tier"], "A100");
     assert_eq!(specs[0]["vram_gb"], json!(80.0));
     assert_eq!(specs[0]["bandwidth_gb_s"], json!(2039.0));
-    assert_eq!(specs[1]["vram_gb"], json!(22.5));
+    assert_eq!(specs[1]["vram_gb"], json!(15.0));
     assert_eq!(specs[1]["bandwidth_gb_s"], json!(300.0));
     assert!(first["checklist"].to_string().contains("gradient_checkpointing"));
     assert_eq!(h.colab.with(|state| state.create_calls.len()), 0);
@@ -119,11 +119,11 @@ fn mismatched_unknown_and_expired_tokens_fail_cleanly() {
         .unwrap()
         .to_string();
     let mismatches = [
-        json!({"session": "other", "tiers": ["A100", "L4"]}),
+        json!({"session": "other", "tiers": ["A100", "T4"]}),
         json!({"session": "train-a", "tiers": ["L4", "A100"]}),
         json!({"session": "train-a", "tiers": ["A100"]}),
-        json!({"session": "train-a", "tiers": ["A100", "L4"], "high_mem": true}),
-        json!({"session": "train-a", "tiers": ["A100", "L4"], "async_wait": true}),
+        json!({"session": "train-a", "tiers": ["A100", "T4"], "high_mem": true}),
+        json!({"session": "train-a", "tiers": ["A100", "T4"], "async_wait": true}),
     ];
     for mut params in mismatches {
         params["confirm_token"] = json!(token);
@@ -260,7 +260,7 @@ fn async_wait_queues_after_confirmation_and_daemon_allocates_with_seven_minute_n
     let queued = call_tool_for_thread(&h.engine, "fornax_wait_gpu", &confirmed, Some(&thread)).unwrap();
     assert_eq!(queued["queued"], json!(true));
     assert_eq!(queued["session"], "train-a");
-    assert_eq!(queued["tiers"], json!(["A100", "L4"]));
+    assert_eq!(queued["tiers"], json!(["A100", "T4"]));
     assert!(queued["message"].as_str().unwrap().contains("never sleep on a timer"));
     assert!(queued["warning"].as_str().unwrap().contains("fornax-daemon"));
     let wait_id = queued["wait_id"].as_str().unwrap().to_string();

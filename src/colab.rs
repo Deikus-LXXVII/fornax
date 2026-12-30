@@ -465,6 +465,10 @@ pub struct CreateOutcome {
 }
 
 impl CreateOutcome {
+    pub fn too_many_sessions(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|refusal| refusal.status == 412)
+    }
+
     pub fn success(session: &str, accelerator: &str) -> Self {
         CreateOutcome {
             ok: true,

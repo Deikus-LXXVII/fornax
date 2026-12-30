@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use fornax::colab::{CreateOutcome, Refusal};
-use fornax::waiter::{attempt_tier, AttemptContext};
+use fornax::waiter::{attempt_tier, AttemptContext, TierAttempt};
 use std::time::Instant;
 
 fn capacity_notes(h: &Harness) -> Vec<String> {
@@ -39,7 +39,7 @@ fn refusal_note_is_scrubbed_and_truncated_to_1000_chars() {
     };
     let mut attempts = Vec::new();
     let result = attempt_tier(&context, "G4", 1, &mut attempts).unwrap();
-    assert!(result.is_some());
+    assert_eq!(result, TierAttempt::TooManySessions);
     let notes = capacity_notes(&h);
     assert_eq!(notes.len(), 1);
     let note = &notes[0];
