@@ -16,7 +16,8 @@ use crate::experiments::append_experiment;
 use crate::preflight::{validate_preflight, QueuedLaunch};
 use crate::relay_client::install_staged_relay_on_session;
 use crate::launcher::{
-    build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan, UNFINISHED_LAUNCH_MARKER,
+    build_launcher_script, build_started_job_check, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan,
+    STARTED_JOB_MARKER, UNFINISHED_LAUNCH_MARKER,
 };
 use crate::scrub::scrub_colab_output;
 use crate::store::{Activity, Job, NewJob, SlotHold, Store, Transition, WaitRow};
@@ -1021,10 +1022,10 @@ impl Engine {
     }
 
     pub fn launch_job(&self, args: LaunchArgs) -> ToolResult<Value> {
-        self.launch_job_as(format!("job-{}", random_hex(5)), args)
+        self.launch_job_as(format!("job-{}", random_hex(5)), None, args)
     }
 
-    fn launch_job_as(&self, job_id: String, args: LaunchArgs) -> ToolResult<Value> {
+    fn launch_job_as(&self, job_id: String, interrupted_at: Option<f64>, args: LaunchArgs) -> ToolResult<Value> {
         let requested_session = validate_existing_session_arg(&args.session)?;
         non_empty_argument("name", &args.name, "non-empty string", "Provide a short descriptive job name such as 'train-lora'.")?;
         non_empty_argument(
@@ -1036,6 +1037,11 @@ impl Engine {
         let clean_pattern = validate_proc_pattern(&args.proc_pattern)?;
         let session_mutex = self.session_lock(&requested_session);
         let _session_guard = session_mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(since) = interrupted_at {
+            if self.store.has_job_since(&requested_session, since)? {
+                return Err(ToolError::Runtime(format!("another job started on {requested_session} after the allocation")));
+            }
+        }
         let _artifact_guard = args
             .artifacts
             .is_some()
@@ -1259,21 +1265,36 @@ impl Engine {
         Ok(response)
     }
 
-    fn run_queued_launch(&self, wait: &WaitRow, raw_launch: &str) -> Result<String, String> {
+    fn job_started_on_vm(&self, session: &str, job_id: &str) -> Result<bool, String> {
+        let answer = self
+            .colab
+            .exec_python(session, &build_started_job_check(job_id), 45)
+            .map_err(|error| error.to_string())?;
+        if !answer.ok() {
+            return Err(format!("cannot check {job_id} on {session}: {}", answer.combined()));
+        }
+        Ok(answer.stdout.contains(STARTED_JOB_MARKER))
+    }
+
+    fn run_queued_launch(&self, wait: &WaitRow, raw_launch: &str, interrupted_at: Option<f64>) -> Result<String, String> {
         let queued = QueuedLaunch::from_stored(raw_launch)
             .ok_or_else(|| "stored launch_json is invalid".to_string())?;
         if let Some(raw_artifacts) = &queued.artifacts {
             let spec = ArtifactSpec::parse(raw_artifacts).map_err(|error| error.to_string())?;
             self.ensure_relay_job_unclaimed(&spec).map_err(|error| error.to_string())?;
-            install_staged_relay_on_session(&self.cfg, self.colab.as_ref(), &wait.session_name, &spec.relay_job_id)
-                .map_err(|error| error.to_string())?;
+            let running_job_uses_the_token =
+                interrupted_at.is_some() && self.job_started_on_vm(&wait.session_name, &queued_job_id(wait))?;
+            if !running_job_uses_the_token {
+                install_staged_relay_on_session(&self.cfg, self.colab.as_ref(), &wait.session_name, &spec.relay_job_id)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         let preflight = wait
             .preflight_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
         let launched = self
-            .launch_job_as(queued_job_id(wait), LaunchArgs {
+            .launch_job_as(queued_job_id(wait), interrupted_at, LaunchArgs {
                 session: wait.session_name.clone(),
                 name: queued.name,
                 command: queued.command,
@@ -1345,31 +1366,25 @@ impl Engine {
         Ok(())
     }
 
-    pub fn hold_messages_of_interrupted_launches(&self, now: f64) -> ToolResult<()> {
-        Ok(self.store.hold_pending_launch_notifications(now + QUEUED_LAUNCH_NOTIFY_DELAY_SEC)?)
+    pub fn protect_interrupted_launches(&self, now: f64) -> ToolResult<()> {
+        Ok(self.store.protect_pending_launches(now + QUEUED_LAUNCH_NOTIFY_DELAY_SEC, now + QUEUE_SAFETY_SEC)?)
     }
 
-    fn resume_launch(&self, wait: &WaitRow, pending_since: f64, now: f64) -> ToolResult<Result<String, String>> {
+    fn resume_launch(&self, wait: &WaitRow, interrupted_at: f64) -> ToolResult<Result<String, String>> {
         let job_id = queued_job_id(wait);
         if self.store.get_job(&job_id)?.is_some() {
             return Ok(Ok(job_id));
         }
-        if now - pending_since >= QUEUE_SAFETY_SEC {
-            return Ok(Err("Fornax was down too long after the allocation; the attached job was not started".to_string()));
-        }
-        if self.store.has_job_since(&wait.session_name, pending_since)? {
-            return Ok(Err("another job started on this session first; the attached job was not started".to_string()));
-        }
         let raw_launch = wait.launch_json.as_deref().unwrap_or_default();
-        Ok(self.run_queued_launch(wait, raw_launch).map_err(|error| {
+        Ok(self.run_queued_launch(wait, raw_launch, Some(interrupted_at)).map_err(|error| {
             format!("Fornax restarted during this launch, so the job may already be running; check the VM before you start it again: {error}")
         }))
     }
 
     fn resume_interrupted_launches(&self, now: f64) -> ToolResult<()> {
         for wait in self.store.waits_with_pending_launch()? {
-            let Some(pending_since) = wait.launch_pending_since else { continue };
-            let outcome = self.resume_launch(&wait, pending_since, now)?;
+            let Some(interrupted_at) = wait.launch_pending_since else { continue };
+            let outcome = self.resume_launch(&wait, interrupted_at)?;
             let mut payload = self.wait_payload(&wait, "gpu_allocated", "allocated", wait.allocated_tier.as_deref(), None);
             let auto_stop_at = self.store.get_session(&wait.session_name)?.and_then(|session| session.auto_stop_after_ts);
             if let Some(fields) = payload.as_object_mut() {
@@ -1415,7 +1430,7 @@ impl Engine {
                 return Ok(());
             };
             if let Some(raw_launch) = &wait.launch_json {
-                let outcome = self.run_queued_launch(wait, raw_launch);
+                let outcome = self.run_queued_launch(wait, raw_launch, None);
                 self.finish_queued_launch(wait, notification_id, payload, outcome, now)?;
             }
             if notification_id.is_some() {

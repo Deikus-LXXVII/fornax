@@ -1878,14 +1878,22 @@ impl Store {
             .optional()
     }
 
-    pub fn hold_pending_launch_notifications(&self, until: f64) -> DbResult<()> {
-        self.conn().execute(
+    pub fn protect_pending_launches(&self, message_after: f64, stop_after: f64) -> DbResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "update agent_notifications set next_attempt_at=max(next_attempt_at, ?)
              where delivered_at is null and expired_at is null and next_attempt_at is not null
              and wait_id in (select wait_id from gpu_wait_queue where launch_pending_since is not null)",
-            [until],
+            [message_after],
         )?;
-        Ok(())
+        tx.execute(
+            "update sessions set auto_stop_after_ts=max(auto_stop_after_ts, ?)
+             where auto_stop_after_ts is not null
+             and name in (select session_name from gpu_wait_queue where launch_pending_since is not null)",
+            [stop_after],
+        )?;
+        tx.commit()
     }
 
     pub fn has_job_since(&self, session: &str, since: f64) -> DbResult<bool> {
@@ -1913,8 +1921,8 @@ impl Store {
         } else {
             let message = crate::events::render_event(notification_id, kind, payload);
             tx.execute(
-                "update agent_notifications set message=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
-                params![message, now, notification_id],
+                "update agent_notifications set message=?, created_at=?, next_attempt_at=? where id=? and delivered_at is null and expired_at is null",
+                params![message, now, now, notification_id],
             )?
         };
         let row = if updated == 1 {

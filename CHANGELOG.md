@@ -7,6 +7,10 @@
 - `fornax_capacity` no longer counts HTTP 412 refusals as missing capacity. They are in the new `own_vm_refusals` field. Rows written by older versions are classified when the statistics are read.
 - `fornax_wait_gpu` and `fornax wait` ask for `L4` before `G4`, `A100` and `H100` when the caller lists it.
 
+### Restart during a queued launch
+
+- When Fornax restarts between the GPU allocation and the attached launch, it now starts the attached job itself. The VM starts each job id once, so the command never runs twice. The automatic stop of that VM waits 7 minutes from the restart. If the VM is gone, or another job started on that session after the allocation, Fornax starts nothing and reports `launch_error`.
+
 ### T3 wake-up and queued launches
 
 - Replaced webhooks with T3 MCP wake-up notifications (`t3_thread_send(mode:"auto")`) delivered from the new `agent_notifications` SQLite outbox by a single daemon sender thread. Events are rendered through the `EventKind` registry (12 events, including `job_session_lost` and `delivery_failed`) with `[fornax] <event>: <summary>`, `Next: <action>`, and compact JSON. Retries run at 30 s, 2 min, and 10 min before giving up and keeping `last_error`; missing or expired login keeps rows pending.

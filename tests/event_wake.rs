@@ -962,6 +962,32 @@ fn wait_gpu_launch_validation_request_hash_and_queued_relay_launch() {
     assert_eq!(failed_event["auto_stop_in_sec"], json!(420.0));
     assert_eq!(engine.store.get_session("q-fail").unwrap().unwrap().auto_stop_after_ts, Some(allocate_at + 11.0 + 420.0));
 
+    colab.with(|state| state.exec_ok = true);
+    let installs = || colab.with(|state| state.launch_scripts.iter().filter(|script| script.contains("fornax_relay_installed")).count());
+    let installs_before = installs();
+    engine
+        .store
+        .execute_raw(&format!(
+            "delete from deliveries where job_id='{job_id}'; delete from jobs where job_id='{job_id}';
+             update gpu_wait_queue set launch_pending_since={allocate_at} where wait_id='{wait_id}';"
+        ))
+        .unwrap();
+    colab.with(|state| {
+        let ready_hook = state.exec_hook.take().unwrap();
+        state.exec_hook = Some(Arc::new(move |session, code| {
+            if code.contains("__FORNAX_JOB_STARTED__") {
+                return Some(fornax::colab::CommandResult {
+                    returncode: 0,
+                    stdout: "__FORNAX_JOB_STARTED__\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            ready_hook(session, code)
+        }));
+    });
+    engine.process_queue_at(allocate_at + 30.0).unwrap();
+    assert!(engine.store.get_job(&job_id).unwrap().is_some());
+    assert_eq!(installs(), installs_before, "a running job keeps its relay token");
     relay.shutdown();
 }
 

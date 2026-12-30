@@ -89,6 +89,37 @@ fn a_restarted_launch_asks_the_vm_for_the_same_job_id() {
     let jobs = engine.store.list_jobs("").unwrap();
     assert_eq!(jobs[0].job_id, wait_id.replacen("wait-", "job-", 1));
     assert_eq!(jobs[0].launcher_pid, Some(777));
+    assert!(h.colab.with(|state| state.launch_scripts[0].contains(&jobs[0].job_id)));
+}
+
+#[test]
+fn a_launch_that_stopped_halfway_on_the_vm_is_reported_and_not_recorded() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    h.colab.with(|state| {
+        state.exec_hook = Some(Arc::new(|_, _| {
+            Some(CommandResult { returncode: 0, stdout: "__FORNAX_LAUNCH_UNFINISHED__\n".to_string(), stderr: String::new() })
+        }))
+    });
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    assert!(engine.store.list_jobs("").unwrap().is_empty());
+    assert!(engine.store.get_session("gpu-vm").unwrap().unwrap().auto_stop_after_ts.is_some());
+    let payload = delivered_payload(&h, &engine, ALLOCATED_AT + 30.0);
+    assert!(payload["launch_error"].as_str().unwrap().contains("may already be running"), "{payload}");
+}
+
+#[test]
+fn a_job_from_before_the_allocation_does_not_block_the_resumed_launch() {
+    let h = harness(vec![live("gpu-vm", "L4")]);
+    launch(&h, "gpu-vm", "older", false);
+    h.engine.store.execute_raw("update jobs set created_at=50.0;").unwrap();
+    queue_with_launch(&h, None);
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
+    assert_eq!(engine.store.list_jobs("").unwrap().len(), 2);
 }
 
 #[test]
@@ -114,17 +145,31 @@ fn a_restart_after_the_job_was_recorded_only_corrects_the_message() {
 }
 
 #[test]
-fn a_long_outage_reports_the_lost_launch_and_starts_nothing() {
+fn a_long_outage_does_not_let_the_auto_stop_kill_the_vm_before_the_launch() {
     let h = harness(vec![]);
     queue_with_launch(&h, Some(TEST_THREAD_ID));
     crash_during_launch(&h, Crash::BeforeTheJobStarted);
     let engine = restarted(&h);
-    let back_at = ALLOCATED_AT + 421.0;
-    engine.process_queue_at(back_at).unwrap();
+    let back_at = ALLOCATED_AT + 25.0 * 3600.0;
+    engine.protect_interrupted_launches(back_at).unwrap();
+    engine.poll_at(back_at).unwrap();
+    assert!(h.colab.with(|state| state.stopped.is_empty()));
+    engine.process_queue_at(back_at + 1.0).unwrap();
+    assert_eq!(engine.store.list_jobs("").unwrap().len(), 1);
+    assert!(delivered_payload(&h, &engine, back_at + 1.0)["job_id"].is_string());
+}
+
+#[test]
+fn a_vm_that_is_gone_after_the_outage_is_reported() {
+    let h = harness(vec![]);
+    queue_with_launch(&h, Some(TEST_THREAD_ID));
+    crash_during_launch(&h, Crash::BeforeTheJobStarted);
+    h.colab.with(|state| state.sessions.clear());
+    let engine = restarted(&h);
+    engine.process_queue_at(ALLOCATED_AT + 30.0).unwrap();
     assert_eq!(launches(&h), 0);
-    let payload = delivered_payload(&h, &engine, back_at);
-    assert!(payload["launch_error"].as_str().unwrap().contains("not started"), "{payload}");
-    assert_eq!(payload["auto_stop_in_sec"], json!(0.0));
+    let payload = delivered_payload(&h, &engine, ALLOCATED_AT + 30.0);
+    assert!(payload["launch_error"].as_str().unwrap().contains("does not exist"), "{payload}");
 }
 
 #[test]
@@ -162,7 +207,7 @@ fn the_message_waits_for_the_restarted_launch() {
     crash_during_launch(&h, Crash::BeforeTheJobStarted);
     let engine = restarted(&h);
     let back_at = ALLOCATED_AT + 200.0;
-    engine.hold_messages_of_interrupted_launches(back_at).unwrap();
+    engine.protect_interrupted_launches(back_at).unwrap();
     engine.deliver_due_notifications(back_at).unwrap();
     assert!(h.waker.calls().is_empty());
     engine.process_queue_at(back_at).unwrap();

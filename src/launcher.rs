@@ -207,6 +207,13 @@ else:
     print('__UNFINISHED__')
 "#;
 
+pub const STARTED_JOB_MARKER: &str = "__FORNAX_JOB_STARTED__";
+
+pub fn build_started_job_check(job_id: &str) -> String {
+    let pid_file = python_string_literal(&format!("{JOB_PIDS_DIR}/{job_id}"));
+    format!("import os\nprint('{STARTED_JOB_MARKER}' if os.path.exists({pid_file}) else 'not started')\n")
+}
+
 pub fn build_launcher_script(plan: &LaunchPlan<'_>) -> String {
     let fail = fail_prefix(plan.job_id);
     let deadman = build_deadman_script(&DeadmanConfig::production(
