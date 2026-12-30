@@ -266,20 +266,36 @@ fn slow_refusals_do_not_use_up_the_deadline() {
 
 #[test]
 fn a_vm_that_stops_during_the_refused_request_makes_the_wait_due_at_once() {
+    for (vm_is_known, stop_clock) in [(true, 1.5), (true, 0.5), (false, 1.5)] {
+        let h = harness(vec![live("other-job", "T4")]);
+        let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+        let created = wait.created_at;
+        if vm_is_known {
+            h.engine.poll_at(created).unwrap();
+        }
+        let engine = Arc::clone(&h.engine);
+        h.colab.with(|state| {
+            state.create_hook = Some(Arc::new(move || {
+                engine.stop_session("other-job", created + stop_clock).unwrap();
+            }))
+        });
+        h.engine.process_queue_at(created + 1.0).unwrap();
+        h.colab.with(|state| state.create_hook = None);
+        h.engine.process_queue_at(created + 2.0).unwrap();
+        assert_eq!(current(&h, &wait.wait_id).status, "allocated", "known={vm_is_known} stop_clock={stop_clock}");
+    }
+}
+
+#[test]
+fn a_refusal_known_only_from_its_message_is_counted_as_ours() {
     let h = harness(vec![live("other-job", "T4")]);
-    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
-    let created = wait.created_at;
-    h.engine.poll_at(created).unwrap();
-    let engine = Arc::clone(&h.engine);
-    h.colab.with(|state| {
-        state.create_hook = Some(Arc::new(move || {
-            engine.stop_session("other-job", created + 1.5).unwrap();
-        }))
-    });
-    h.engine.process_queue_at(created + 1.0).unwrap();
-    h.colab.with(|state| state.create_hook = None);
-    h.engine.process_queue_at(created + 2.0).unwrap();
-    assert_eq!(current(&h, &wait.wait_id).status, "allocated");
+    let message = "[colab] Allocation refused (precondition failed).";
+    let refusal = CreateOutcome { capacity_limited: false, ..busy(message) };
+    let wait = queue_wait(&h, &["L4"], 100, vec![refusal]);
+    h.engine.process_queue_at(wait.created_at + 1.0).unwrap();
+    assert!(current(&h, &wait.wait_id).hold.is_some());
+    let summary = h.engine.store.capacity_summary(168, fornax::util::now_ts()).unwrap();
+    assert_eq!(summary["own_vm_refusals"], json!(1));
 }
 
 #[test]

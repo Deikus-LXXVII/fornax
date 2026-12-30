@@ -776,7 +776,7 @@ fn make_waits_of_stopped_vms_due(conn: &Connection) -> DbResult<()> {
          where status='queued' and held_by is not null and exists(
             select 1 from json_each(gpu_wait_queue.held_by) as holder
             join sessions on sessions.name = json_extract(holder.value, '$.session')
-            where sessions.status='stopped' and sessions.last_seen >= gpu_wait_queue.held_since)",
+            where sessions.status='stopped')",
         [],
     )?;
     Ok(())
@@ -1738,6 +1738,11 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn make_wait_due(&self, wait_id: &str) -> DbResult<()> {
+        self.conn().execute("update gpu_wait_queue set last_attempt_at=null where wait_id=?", [wait_id])?;
+        Ok(())
+    }
+
     pub fn start_wait_attempt(&self, wait: &mut WaitRow, now: f64) -> DbResult<()> {
         let deadline = wait.deadline_with_hold(now);
         self.conn().execute(
@@ -1749,13 +1754,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn hold_wait(&self, wait_id: &str, holders: &[SlotHolder], since: f64, now: f64) -> DbResult<()> {
-        let conn = self.conn();
-        conn.execute(
+    pub fn hold_wait(&self, wait_id: &str, hold: &SlotHold, now: f64) -> DbResult<()> {
+        self.conn().execute(
             "update gpu_wait_queue set last_attempt_at=?1, held_by=?2, held_since=?3 where wait_id=?4 and status='queued'",
-            params![now, SlotHolder::list_to_json(holders).to_string(), since, wait_id],
+            params![now, SlotHolder::list_to_json(&hold.holders).to_string(), hold.since, wait_id],
         )?;
-        make_waits_of_stopped_vms_due(&conn)
+        Ok(())
     }
 
     pub fn mark_wait_attempt_end(&self, wait_id: &str, now: f64) -> DbResult<()> {

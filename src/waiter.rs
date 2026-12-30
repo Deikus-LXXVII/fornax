@@ -152,7 +152,7 @@ pub fn attempt_tier(
         eprintln!("fornax create timed out session={} tier={tier}; {timeout_note}", context.session);
     }
 
-    if outcome.ok || outcome.capacity_limited || outcome.timed_out || outcome.refusal.is_some() {
+    if outcome.ok || outcome.capacity_limited || outcome.timed_out || outcome.refusal.is_some() || refused_for_own_vm {
         let mut note = if outcome.ok {
             "allocated".to_string()
         } else if outcome.timed_out {

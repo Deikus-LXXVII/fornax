@@ -17,7 +17,7 @@ use crate::preflight::{validate_preflight, QueuedLaunch};
 use crate::relay_client::install_staged_relay_on_session;
 use crate::launcher::{build_launcher_script, deadman_seconds_from_env, parse_launcher_pid, LaunchPlan};
 use crate::scrub::scrub_colab_output;
-use crate::store::{Activity, Job, NewJob, Store, Transition, WaitRow};
+use crate::store::{Activity, Job, NewJob, SlotHold, Store, Transition, WaitRow};
 use crate::telemetry::{build_vm_probe_script, parse_vm_probe_output, JobProbeSpec, VmProbe};
 use crate::util::{iso_utc, now_ts, random_hex, stable_hash, truncate_chars};
 use crate::waiter::{
@@ -1425,7 +1425,11 @@ impl Engine {
             match attempted {
                 Ok(RoundOutcome::Settled(result)) => self.settle_wait(&wait, &result, settled_at)?,
                 Ok(RoundOutcome::HeldBy(holders)) => {
-                    self.store.hold_wait(&wait.wait_id, &holders, wait_now, settled_at)?
+                    let hold = SlotHold { holders, since: wait_now };
+                    self.store.hold_wait(&wait.wait_id, &hold, settled_at)?;
+                    if !still_holds_slot(&hold, &self.colab.list_sessions(), wait_now) {
+                        self.store.make_wait_due(&wait.wait_id)?;
+                    }
                 }
                 Ok(RoundOutcome::TryLater) if settled_at >= wait.deadline_at => {
                     self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), settled_at)?
