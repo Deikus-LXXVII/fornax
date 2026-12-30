@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use fornax::capabilities::{default_cli_capabilities, CliCapabilities};
-use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, ReleaseOutcome, SessionList, StopOutcome, UsageInfo};
+use fornax::colab::{Colab, CommandResult, CreateOutcome, LiveSession, Refusal, ReleaseOutcome, SessionList, StopOutcome, UsageInfo};
 use fornax::config::Config;
 use fornax::engine::Engine;
 use fornax::errors::ValidationResult;
@@ -109,6 +109,13 @@ pub fn busy(output: &str) -> CreateOutcome {
         capacity_limited: true,
         output: output.to_string(),
         ..CreateOutcome::success("", "")
+    }
+}
+
+pub fn too_many_sessions() -> CreateOutcome {
+    CreateOutcome {
+        refusal: Some(Refusal { status: 412, body: "Precondition Failed".to_string() }),
+        ..busy("fornax-refusal {\"status\": 412, \"body\": \"\"}\nAllocation refused (precondition failed)")
     }
 }
 
