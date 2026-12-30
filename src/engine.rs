@@ -1427,7 +1427,8 @@ impl Engine {
                 Ok(RoundOutcome::HeldBy(holders)) => {
                     let hold = SlotHold { holders, since: wait_now };
                     self.store.hold_wait(&wait.wait_id, &hold, settled_at)?;
-                    if !still_holds_slot(&hold, &self.colab.list_sessions(), wait_now) {
+                    let sessions_after = self.colab.list_sessions();
+                    if !sessions_after.ok || !still_holds_slot(&hold, &sessions_after, wait_now) {
                         self.store.make_wait_due(&wait.wait_id)?;
                     }
                 }

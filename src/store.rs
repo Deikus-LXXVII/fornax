@@ -1739,7 +1739,7 @@ impl Store {
     }
 
     pub fn make_wait_due(&self, wait_id: &str) -> DbResult<()> {
-        self.conn().execute("update gpu_wait_queue set last_attempt_at=null where wait_id=?", [wait_id])?;
+        self.conn().execute("update gpu_wait_queue set last_attempt_at=null where wait_id=? and status='queued'", [wait_id])?;
         Ok(())
     }
 

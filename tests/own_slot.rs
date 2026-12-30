@@ -287,6 +287,45 @@ fn a_vm_that_stops_during_the_refused_request_makes_the_wait_due_at_once() {
 }
 
 #[test]
+fn a_stop_during_the_request_is_seen_after_one_failed_session_list() {
+    let h = harness(vec![live("other-job", "T4")]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    let created = wait.created_at;
+    let engine = Arc::clone(&h.engine);
+    let colab = Arc::clone(&h.colab);
+    h.colab.with(|state| {
+        state.create_hook = Some(Arc::new(move || {
+            engine.stop_session("other-job", created + 1.5).unwrap();
+            colab.with(|state| state.sessions_ok = false);
+        }))
+    });
+    h.engine.process_queue_at(created + 1.0).unwrap();
+    h.colab.with(|state| {
+        state.create_hook = None;
+        state.sessions_ok = true;
+    });
+    h.engine.process_queue_at(created + 2.0).unwrap();
+    assert_eq!(current(&h, &wait.wait_id).status, "allocated");
+}
+
+#[test]
+fn a_lasting_session_list_failure_does_not_repeat_the_request() {
+    let h = harness(vec![live("other-job", "T4")]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    let created = wait.created_at;
+    let colab = Arc::clone(&h.colab);
+    h.colab.with(|state| {
+        state.create_hook = Some(Arc::new(move || colab.with(|state| state.sessions_ok = false)))
+    });
+    for second in 1..9 {
+        h.engine.process_queue_at(created + f64::from(second)).unwrap();
+    }
+    assert_eq!(create_calls(&h), 1);
+    assert_eq!(h.colab.with(|state| state.list_calls), 3);
+    assert!(current(&h, &wait.wait_id).hold.is_some());
+}
+
+#[test]
 fn a_refusal_known_only_from_its_message_is_counted_as_ours() {
     let h = harness(vec![live("other-job", "T4")]);
     let message = "[colab] Allocation refused (precondition failed).";
