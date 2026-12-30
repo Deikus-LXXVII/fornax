@@ -46,20 +46,20 @@ fn text_of(response: &Value) -> Value {
 #[test]
 fn first_wait_call_returns_token_and_never_touches_colab() {
     let h = harness(vec![]);
-    let first = call_tool(&h.engine, "fornax_wait_gpu", &wait_args(json!({"high_mem": false}))).unwrap();
+    let first = call_tool(&h.engine, "fornax_wait_gpu", &wait_args(json!({"high_mem": false, "tiers": ["A100", "L4"]}))).unwrap();
     assert_eq!(first["confirmation_required"], json!(true));
     let token = first["confirm_token"].as_str().unwrap();
     assert!(token.starts_with("cf-"));
     assert_eq!(first["requested"]["session"], "train-a");
-    assert_eq!(first["requested"]["tiers"], json!(["A100", "T4"]));
+    assert_eq!(first["requested"]["tiers"], json!(["L4", "A100"]));
     assert_eq!(first["requested"]["high_mem"], json!(false));
     assert_eq!(first["requested"]["async_wait"], json!(false));
     let specs = first["requested"]["specs"].as_array().unwrap();
-    assert_eq!(specs[0]["tier"], "A100");
-    assert_eq!(specs[0]["vram_gb"], json!(80.0));
-    assert_eq!(specs[0]["bandwidth_gb_s"], json!(2039.0));
-    assert_eq!(specs[1]["vram_gb"], json!(15.0));
-    assert_eq!(specs[1]["bandwidth_gb_s"], json!(300.0));
+    assert_eq!(specs[0]["vram_gb"], json!(22.5));
+    assert_eq!(specs[0]["bandwidth_gb_s"], json!(300.0));
+    assert_eq!(specs[1]["tier"], "A100");
+    assert_eq!(specs[1]["vram_gb"], json!(80.0));
+    assert_eq!(specs[1]["bandwidth_gb_s"], json!(2039.0));
     assert!(first["checklist"].to_string().contains("gradient_checkpointing"));
     assert_eq!(h.colab.with(|state| state.create_calls.len()), 0);
     assert!(h.engine.store.list_waits(false).unwrap().is_empty());
