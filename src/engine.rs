@@ -1389,13 +1389,14 @@ impl Engine {
             colab: self.colab.as_ref(),
             store: self.store.as_ref(),
             session: &wait.session_name,
+            sessions_before: sessions,
             high_mem: wait.high_mem,
             base_elapsed_sec: (now - wait.created_at - wait.total_hold_sec()).max(0.0),
             started,
         };
         let attempt_number = u32::try_from(wait.attempts).unwrap_or(0) + 1;
         let out_of_time = || now + started.elapsed().as_secs_f64() >= wait.deadline_at;
-        attempt_round(&context, &wait.tiers, attempt_number, sessions, &mut Vec::new(), &out_of_time)
+        attempt_round(&context, &wait.tiers, attempt_number, &mut Vec::new(), &out_of_time)
     }
 
     pub fn process_queue_at(&self, now: f64) -> ToolResult<usize> {
@@ -1423,10 +1424,12 @@ impl Engine {
             let settled_at = clock();
             match attempted {
                 Ok(RoundOutcome::Settled(result)) => self.settle_wait(&wait, &result, settled_at)?,
-                Ok(_) if settled_at >= wait.deadline_at => {
+                Ok(RoundOutcome::HeldBy(holders)) => {
+                    self.store.hold_wait(&wait.wait_id, &holders, wait_now, settled_at)?
+                }
+                Ok(RoundOutcome::TryLater) if settled_at >= wait.deadline_at => {
                     self.settle_wait(&wait, &json!({"allocated": false, "timed_out": true}), settled_at)?
                 }
-                Ok(RoundOutcome::HeldBy(holders)) => self.store.hold_wait(&wait.wait_id, &holders, settled_at)?,
                 Ok(RoundOutcome::TryLater) => self.store.mark_wait_attempt_end(&wait.wait_id, settled_at)?,
                 Err(error) => self.settle_wait(
                     &wait,

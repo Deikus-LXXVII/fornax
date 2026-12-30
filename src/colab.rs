@@ -163,6 +163,7 @@ const RELEASE_TIMEOUT_SEC: u64 = 180;
 const RELEASED_MARKER: &str = "fornax-released ";
 const NONE_MARKER: &str = "fornax-no-assignment";
 const NAMED_MARKER: &str = "fornax-named ";
+const SESSION_LIMIT_MESSAGE: &str = "Allocation refused (precondition failed)";
 const REFUSAL_MARKER: &str = "fornax-refusal ";
 const PINNED_NEW_SCRIPT: &str = r#"import json, sys
 sys.path = [entry for entry in sys.path if entry]
@@ -466,7 +467,9 @@ pub struct CreateOutcome {
 
 impl CreateOutcome {
     pub fn too_many_sessions(&self) -> bool {
-        self.refusal.as_ref().is_some_and(|refusal| refusal.status == 412)
+        let refused = self.refusal.as_ref().is_some_and(|refusal| refusal.status == 412)
+            || self.output.contains(SESSION_LIMIT_MESSAGE);
+        refused && !self.ok && !self.quota_exceeded && !self.auth_required
     }
 
     pub fn success(session: &str, accelerator: &str) -> Self {

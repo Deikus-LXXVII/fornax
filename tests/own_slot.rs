@@ -4,7 +4,10 @@ use common::*;
 use fornax::colab::CreateOutcome;
 use fornax::store::{Store, WaitRow};
 use fornax::tools::{call_tool, run_sync_wait};
+use fornax::waiter::{wait_for_runtime, WaitRequest};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
 
 const DAY_SEC: f64 = 86_400.0;
 
@@ -180,11 +183,22 @@ fn rows_written_before_the_upgrade_are_classified_too() {
     )
     .unwrap();
     drop(old);
-    for _ in 0..2 {
-        let summary = Store::open(&path).unwrap().capacity_summary(1, 2000.0).unwrap();
-        assert_eq!(tier_stats(&summary, "L4")["attempts"], json!(2));
-        assert_eq!(summary["own_vm_refusals"], json!(2));
-    }
+    let store = Store::open(&path).unwrap();
+    let summary = store.capacity_summary(1, 2000.0).unwrap();
+    assert_eq!(tier_stats(&summary, "L4")["attempts"], json!(2));
+    assert_eq!(summary["own_vm_refusals"], json!(2));
+
+    let older_binary = rusqlite::Connection::open(&path).unwrap();
+    older_binary
+        .execute(
+            "insert into capacity_events(ts, hour_utc, accelerator, success, capacity_limited, note)
+             values(1004, 0, 'L4', 0, 1, 'fornax-refusal {\"status\": 412}')",
+            [],
+        )
+        .unwrap();
+    let summary = store.capacity_summary(1, 2000.0).unwrap();
+    assert_eq!(tier_stats(&summary, "L4")["attempts"], json!(2));
+    assert_eq!(summary["own_vm_refusals"], json!(3));
 }
 
 #[test]
@@ -198,4 +212,96 @@ fn l4_is_asked_before_the_scarce_gpus_when_the_caller_accepts_it() {
     assert_eq!(requested(json!(["L4", "T4"])), json!(["L4", "T4"]));
     assert_eq!(requested(json!(["T4", "L4"])), json!(["T4", "L4"]));
     assert_eq!(requested(json!(["G4", "A100"])), json!(["G4", "A100"]));
+}
+
+#[test]
+fn a_quota_refusal_fails_the_wait_even_when_its_status_is_412() {
+    for sessions in [vec![], vec![live("cpu-box", "CPU")]] {
+        let h = harness(sessions);
+        let quota = CreateOutcome { quota_exceeded: true, capacity_limited: false, ..too_many_sessions() };
+        let wait = queue_wait(&h, &["L4"], 100, vec![quota]);
+        h.engine.process_queue_at(wait.created_at + 1.0).unwrap();
+        let failed = current(&h, &wait.wait_id);
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.unwrap().starts_with("quota_exceeded"));
+    }
+}
+
+#[test]
+fn a_412_without_any_vm_of_ours_counts_as_missing_capacity() {
+    let h = harness(vec![]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    h.engine.process_queue_at(wait.created_at + 1.0).unwrap();
+    let summary = h.engine.store.capacity_summary(168, fornax::util::now_ts()).unwrap();
+    assert_eq!(summary["own_vm_refusals"], json!(0));
+    assert_eq!(tier_stats(&summary, "L4")["busy_hits"], json!(1));
+}
+
+#[test]
+fn a_synchronous_wait_reuses_its_own_session_that_appears_between_rounds() {
+    let h = harness(vec![]);
+    h.colab.with(|state| state.create_seq.extend([busy("HTTP 503"), too_many_sessions()]));
+    let request = WaitRequest { session: "waiting", tiers: &["L4".to_string()], high_mem: false, max_wait_sec: 900.0, poll_interval_sec: 10.0 };
+    let colab = Arc::clone(&h.colab);
+    let mut appear = |_: Duration| colab.with(|state| state.sessions = vec![live("waiting", "L4")]);
+    let result = wait_for_runtime(h.colab.as_ref(), h.engine.store.as_ref(), &request, &mut appear).unwrap();
+    assert_eq!((result["allocated"].clone(), result["reused"].clone()), (json!(true), json!(true)));
+    assert_eq!(create_calls(&h), 1);
+}
+
+#[test]
+fn slow_refusals_do_not_use_up_the_deadline() {
+    let h = harness(vec![live("other-job", "T4")]);
+    h.colab.with(|state| state.create_hook = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(1100)))));
+    let wait = queue_wait(&h, &["L4", "A100"], 2, vec![too_many_sessions(), too_many_sessions(), too_many_sessions(), too_many_sessions()]);
+    let created = wait.created_at;
+    h.engine.process_queue_at(created + 1.0).unwrap();
+    assert_eq!(current(&h, &wait.wait_id).status, "queued");
+    h.engine.process_queue_at(created + 1000.0).unwrap();
+    let rechecked = current(&h, &wait.wait_id);
+    assert_eq!(create_calls(&h), 4);
+    assert_eq!(rechecked.status, "queued");
+    assert_eq!(rechecked.deadline_with_hold(created + 1100.0), created + 1101.0);
+}
+
+#[test]
+fn a_vm_that_stops_during_the_refused_request_makes_the_wait_due_at_once() {
+    let h = harness(vec![live("other-job", "T4")]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    let created = wait.created_at;
+    h.engine.poll_at(created).unwrap();
+    let engine = Arc::clone(&h.engine);
+    h.colab.with(|state| {
+        state.create_hook = Some(Arc::new(move || {
+            engine.stop_session("other-job", created + 1.5).unwrap();
+        }))
+    });
+    h.engine.process_queue_at(created + 1.0).unwrap();
+    h.colab.with(|state| state.create_hook = None);
+    h.engine.process_queue_at(created + 2.0).unwrap();
+    assert_eq!(current(&h, &wait.wait_id).status, "allocated");
+}
+
+#[test]
+fn a_vm_listed_as_stopped_makes_the_wait_due_at_once() {
+    let h = harness(vec![live("other-job", "T4")]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    let created = wait.created_at;
+    h.engine.poll_at(created).unwrap();
+    h.engine.process_queue_at(created + 1.0).unwrap();
+    h.colab.with(|state| state.sessions[0].status = "stopped".to_string());
+    h.engine.poll_at(created + 2.0).unwrap();
+    h.engine.process_queue_at(created + 3.0).unwrap();
+    assert_eq!(current(&h, &wait.wait_id).status, "allocated");
+}
+
+#[test]
+fn a_wait_that_timed_out_no_longer_names_a_holder() {
+    let h = harness(vec![live("other-job", "T4")]);
+    let wait = queue_wait(&h, &["L4"], 100, vec![too_many_sessions()]);
+    h.engine.process_queue_at(wait.created_at + 1.0).unwrap();
+    h.engine.process_queue_at(wait.created_at + DAY_SEC + 110.0).unwrap();
+    let settled = current(&h, &wait.wait_id);
+    assert_eq!(settled.status, "timed_out");
+    assert_eq!(settled.to_json()["held_by"], Value::Null);
 }

@@ -33,13 +33,14 @@ fn refusal_note_is_scrubbed_and_truncated_to_1000_chars() {
         colab: h.colab.as_ref(),
         store: h.engine.store.as_ref(),
         session: "s-refused",
+        sessions_before: &fornax::colab::Colab::list_sessions(h.colab.as_ref()),
         high_mem: false,
         base_elapsed_sec: 0.0,
         started: Instant::now(),
     };
     let mut attempts = Vec::new();
     let result = attempt_tier(&context, "G4", 1, &mut attempts).unwrap();
-    assert_eq!(result, TierAttempt::TooManySessions);
+    assert!(matches!(result, TierAttempt::Settled(_)), "{result:?}");
     let notes = capacity_notes(&h);
     assert_eq!(notes.len(), 1);
     let note = &notes[0];

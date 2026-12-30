@@ -57,6 +57,7 @@ pub struct FakeState {
     pub exec_calls: usize,
     pub launch_scripts: Vec<String>,
     pub exec_hook: Option<ExecHook>,
+    pub create_hook: Option<CreateHook>,
     pub appear_on_create: VecDeque<LiveSession>,
     pub own_on_create: Option<LiveSession>,
     pub own_by_hash: HashMap<String, String>,
@@ -65,6 +66,7 @@ pub struct FakeState {
     pub release_fails: bool,
 }
 
+pub type CreateHook = Arc<dyn Fn() + Send + Sync>;
 pub type ExecHook = Arc<dyn Fn(&str, &str) -> Option<CommandResult> + Send + Sync>;
 
 pub struct FakeColab {
@@ -182,6 +184,9 @@ impl Colab for FakeColab {
     }
 
     fn create_session(&self, name: &str, accelerator: &str, high_mem: bool) -> ValidationResult<CreateOutcome> {
+        if let Some(hook) = self.with(|state| state.create_hook.clone()) {
+            hook();
+        }
         self.with(|state| {
             state.create_calls.push((name.to_string(), accelerator.to_string(), high_mem));
             let outcome = state

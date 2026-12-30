@@ -4,7 +4,7 @@
 
 - A queued GPU wait that Colab refuses with HTTP 412 ("too many sessions") on every tier is now held while the account's own VMs run. It sends no requests, its deadline does not run (at most 24 hours in total), and it continues when one of those VMs stops. `fornax_overview` shows `held_by`. Before, such a wait polled until its deadline ran out.
 - A synchronous wait refused this way returns at once with `held_by` and a hint to use `async_wait=true`.
-- `fornax_capacity` no longer counts HTTP 412 refusals as missing capacity. They are in the new `own_vm_refusals` field. Existing rows are classified once when the database opens.
+- `fornax_capacity` no longer counts HTTP 412 refusals as missing capacity. They are in the new `own_vm_refusals` field. Rows written by older versions are classified when the statistics are read.
 - `fornax_wait_gpu` and `fornax wait` ask for `L4` before `G4`, `A100` and `H100` when the caller lists it.
 
 ### T3 wake-up and queued launches

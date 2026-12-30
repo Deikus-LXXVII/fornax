@@ -120,7 +120,7 @@ fn mismatched_unknown_and_expired_tokens_fail_cleanly() {
         .to_string();
     let mismatches = [
         json!({"session": "other", "tiers": ["A100", "T4"]}),
-        json!({"session": "train-a", "tiers": ["L4", "A100"]}),
+        json!({"session": "train-a", "tiers": ["T4", "A100"]}),
         json!({"session": "train-a", "tiers": ["A100"]}),
         json!({"session": "train-a", "tiers": ["A100", "T4"], "high_mem": true}),
         json!({"session": "train-a", "tiers": ["A100", "T4"], "async_wait": true}),

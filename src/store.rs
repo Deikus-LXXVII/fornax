@@ -504,7 +504,8 @@ impl SlotHolder {
             .as_array()?
             .iter()
             .map(|entry| Some(SlotHolder { session: text(entry, "session")?, accelerator: text(entry, "accelerator")? }))
-            .collect()
+            .collect::<Option<Vec<_>>>()
+            .filter(|holders| !holders.is_empty())
     }
 }
 
@@ -769,8 +770,26 @@ fn classify_old_capacity_events(conn: &Connection) -> DbResult<()> {
     Ok(())
 }
 
-fn make_held_waits_due(conn: &Connection) -> DbResult<()> {
-    conn.execute("update gpu_wait_queue set last_attempt_at=null where status='queued' and held_by is not null", [])?;
+fn make_waits_of_stopped_vms_due(conn: &Connection) -> DbResult<()> {
+    conn.execute(
+        "update gpu_wait_queue set last_attempt_at=null
+         where status='queued' and held_by is not null and exists(
+            select 1 from json_each(gpu_wait_queue.held_by) as holder
+            join sessions on sessions.name = json_extract(holder.value, '$.session')
+            where sessions.status='stopped' and sessions.last_seen >= gpu_wait_queue.held_since)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn make_waits_held_by_due(conn: &Connection, session: &str) -> DbResult<()> {
+    conn.execute(
+        "update gpu_wait_queue set last_attempt_at=null
+         where status='queued' and held_by is not null and exists(
+            select 1 from json_each(gpu_wait_queue.held_by) as holder
+            where json_extract(holder.value, '$.session') = ?)",
+        [session],
+    )?;
     Ok(())
 }
 
@@ -936,7 +955,6 @@ impl Store {
         }
         ensure_column(&conn, "usage_snapshots", "usage_rate_cu_per_hour", "real")?;
         ensure_column(&conn, "capacity_events", "own_vm_refusal", "int")?;
-        classify_old_capacity_events(&conn)?;
         conn.execute_batch(DELIVERY_SCHEMA)?;
         for (column, declaration) in DELIVERY_MIGRATIONS {
             ensure_column(&conn, "deliveries", column, declaration)?;
@@ -1026,9 +1044,10 @@ impl Store {
     pub fn capacity_summary(&self, hours: i64, now: f64) -> DbResult<Value> {
         let cutoff = now - (hours.max(1) as f64) * 3600.0;
         let conn = self.conn();
+        classify_old_capacity_events(&conn)?;
         let mut tier_statement = conn.prepare(
             "select accelerator, count(*), sum(success), sum(capacity_limited), avg(case when success=1 then wait_sec end), max(ts)
-             from capacity_events where ts >= ? and coalesce(own_vm_refusal, 0) = 0 group by accelerator order by count(*) desc",
+             from capacity_events where ts >= ? and own_vm_refusal = 0 group by accelerator order by count(*) desc",
         )?;
         let tier_rows = tier_statement
             .query_map([cutoff], |row| {
@@ -1043,7 +1062,7 @@ impl Store {
             })?
             .collect::<DbResult<Vec<_>>>()?;
         let mut hour_statement = conn.prepare(
-            "select accelerator, hour_utc, count(*), sum(success) from capacity_events where ts >= ? and coalesce(own_vm_refusal, 0) = 0
+            "select accelerator, hour_utc, count(*), sum(success) from capacity_events where ts >= ? and own_vm_refusal = 0
              group by accelerator, hour_utc order by accelerator, hour_utc",
         )?;
         let hourly = hour_statement
@@ -1205,10 +1224,9 @@ impl Store {
                     "update sessions set status='stopped', last_seen=?, auto_stop_after_ts=null, auto_stop_reason=null where name=?",
                     params![now, name],
                 )?;
-                make_held_waits_due(&conn)?;
             }
         }
-        Ok(())
+        make_waits_of_stopped_vms_due(&conn)
     }
 
     pub fn list_sessions(&self, active_only: bool) -> DbResult<Vec<SessionRow>> {
@@ -1556,7 +1574,7 @@ impl Store {
             "update sessions set status='stopped', last_seen=?, auto_stop_after_ts=null, auto_stop_reason=null where name=?",
             params![now, session],
         )?;
-        make_held_waits_due(&conn)
+        make_waits_held_by_due(&conn, session)
     }
 
     pub fn stop_candidate_sessions(&self) -> DbResult<Vec<String>> {
@@ -1731,12 +1749,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn hold_wait(&self, wait_id: &str, holders: &[SlotHolder], now: f64) -> DbResult<()> {
-        self.conn().execute(
-            "update gpu_wait_queue set last_attempt_at=?1, held_by=?2, held_since=?1 where wait_id=?3 and status='queued'",
-            params![now, SlotHolder::list_to_json(holders).to_string(), wait_id],
+    pub fn hold_wait(&self, wait_id: &str, holders: &[SlotHolder], since: f64, now: f64) -> DbResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "update gpu_wait_queue set last_attempt_at=?1, held_by=?2, held_since=?3 where wait_id=?4 and status='queued'",
+            params![now, SlotHolder::list_to_json(holders).to_string(), since, wait_id],
         )?;
-        Ok(())
+        make_waits_of_stopped_vms_due(&conn)
     }
 
     pub fn mark_wait_attempt_end(&self, wait_id: &str, now: f64) -> DbResult<()> {
@@ -1758,7 +1777,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "update gpu_wait_queue set status=?, allocated_tier=null, error=? where wait_id=? and status='queued'",
+            "update gpu_wait_queue set status=?, allocated_tier=null, error=?, held_by=null, held_since=null where wait_id=? and status='queued'",
             params![status, error, wait_id],
         )?;
         let notified = match notify_thread.filter(|_| changed == 1) {

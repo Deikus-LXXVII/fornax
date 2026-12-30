@@ -14,6 +14,7 @@ pub struct AttemptContext<'a> {
     pub colab: &'a dyn Colab,
     pub store: &'a Store,
     pub session: &'a str,
+    pub sessions_before: &'a SessionList,
     pub high_mem: bool,
     pub base_elapsed_sec: f64,
     pub started: Instant,
@@ -33,7 +34,7 @@ fn round1(value: f64) -> f64 {
 pub enum TierAttempt {
     Settled(Value),
     NoCapacity,
-    TooManySessions,
+    RefusedForOwnVm,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,24 +48,23 @@ pub fn attempt_round(
     context: &AttemptContext<'_>,
     tiers: &[String],
     attempt_num: u32,
-    sessions_before: &SessionList,
     attempts: &mut Vec<Value>,
     out_of_time: &dyn Fn() -> bool,
 ) -> ToolResult<RoundOutcome> {
     let mut only_session_refusals = true;
-    for tier in tiers {
-        if out_of_time() {
+    for (index, tier) in tiers.iter().enumerate() {
+        let every_answer_was_a_session_refusal = index > 0 && only_session_refusals;
+        if !every_answer_was_a_session_refusal && out_of_time() {
             return Ok(RoundOutcome::Settled(json!({"allocated": false, "timed_out": true})));
         }
         match attempt_tier(context, tier, attempt_num, attempts)? {
             TierAttempt::Settled(result) => return Ok(RoundOutcome::Settled(result)),
             TierAttempt::NoCapacity => only_session_refusals = false,
-            TierAttempt::TooManySessions => {}
+            TierAttempt::RefusedForOwnVm => {}
         }
     }
-    let holders = slot_holders(sessions_before);
-    if only_session_refusals && !holders.is_empty() {
-        return Ok(RoundOutcome::HeldBy(holders));
+    if only_session_refusals {
+        return Ok(RoundOutcome::HeldBy(slot_holders(context.sessions_before)));
     }
     Ok(RoundOutcome::TryLater)
 }
@@ -96,7 +96,7 @@ pub fn attempt_tier(
     let tier_started = Instant::now();
     let outcome = context.colab.create_session(context.session, tier, context.high_mem)?;
     let elapsed = context.elapsed();
-    let too_many_sessions = outcome.too_many_sessions();
+    let refused_for_own_vm = outcome.too_many_sessions() && !slot_holders(context.sessions_before).is_empty();
 
     let mut timeout_note = String::from("create_timed_out");
     if outcome.timed_out {
@@ -168,8 +168,8 @@ pub fn attempt_tier(
             &CapacityEvent {
                 accelerator: tier,
                 success: outcome.ok,
-                capacity_limited: outcome.capacity_limited && !too_many_sessions,
-                own_vm_refusal: too_many_sessions,
+                capacity_limited: outcome.capacity_limited && !refused_for_own_vm,
+                own_vm_refusal: refused_for_own_vm,
                 wait_sec: if outcome.ok { elapsed } else { tier_started.elapsed().as_secs_f64() },
                 session_name: context.session,
                 note: &note,
@@ -182,7 +182,7 @@ pub fn attempt_tier(
         "tier": tier,
         "ok": outcome.ok,
         "capacity_limited": outcome.capacity_limited,
-        "too_many_sessions": too_many_sessions,
+        "own_vm_refusal": refused_for_own_vm,
         "invalid_request": outcome.invalid_request,
         "elapsed_sec": round1(elapsed),
     }));
@@ -210,8 +210,8 @@ pub fn attempt_tier(
             "attempts": attempts,
         })));
     }
-    if too_many_sessions {
-        return Ok(TierAttempt::TooManySessions);
+    if refused_for_own_vm {
+        return Ok(TierAttempt::RefusedForOwnVm);
     }
     if outcome.auth_required {
         return Ok(TierAttempt::Settled(failure(json!({"auth_required": true, "error": outcome.output}))));
@@ -296,10 +296,6 @@ pub fn wait_for_runtime(
     let mut attempts: Vec<Value> = Vec::new();
     let mut attempt_num: u32 = 0;
 
-    if let Some(reused) = existing_session_result(&colab.list_sessions(), &clean_session, &ordered_tiers)? {
-        return Ok(reused);
-    }
-
     let timed_out = |attempts: &Vec<Value>| {
         json!({
             "allocated": false,
@@ -311,24 +307,28 @@ pub fn wait_for_runtime(
 
     loop {
         attempt_num += 1;
+        let sessions = colab.list_sessions();
+        if let Some(reused) = existing_session_result(&sessions, &clean_session, &ordered_tiers)? {
+            return Ok(reused);
+        }
         let context = AttemptContext {
             colab,
             store,
             session: &clean_session,
+            sessions_before: &sessions,
             high_mem: request.high_mem,
             base_elapsed_sec: 0.0,
             started,
         };
-        let sessions = colab.list_sessions();
         let out_of_time = || attempt_num > 1 && started.elapsed().as_secs_f64() >= request.max_wait_sec;
-        match attempt_round(&context, &ordered_tiers, attempt_num, &sessions, &mut attempts, &out_of_time)? {
+        match attempt_round(&context, &ordered_tiers, attempt_num, &mut attempts, &out_of_time)? {
             RoundOutcome::Settled(result) if result["timed_out"] == json!(true) => return Ok(timed_out(&attempts)),
             RoundOutcome::Settled(result) => return Ok(result),
             RoundOutcome::HeldBy(holders) => {
                 return Ok(json!({
                     "allocated": false,
                     "held_by": SlotHolder::list_to_json(&holders),
-                    "hint": "Colab refuses another VM while these VMs of this account run. Repeat with async_wait=true: Fornax then waits without using up max_wait_sec and asks for the GPU as soon as one of them stops.",
+                    "hint": "Colab refuses another VM while these VMs of this account run. Repeat with async_wait=true (CLI: --async): Fornax then waits without using up max_wait_sec and asks for the GPU as soon as one of them stops.",
                     "wait_sec": round1(started.elapsed().as_secs_f64()),
                     "attempts": attempts,
                 }));
